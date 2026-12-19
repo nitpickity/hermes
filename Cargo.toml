@@ -1,0 +1,3 @@
+[workspace]
+members = ["hermes-core", "hermes-transfer", "hermes-demo"]
+resolver = "3"
