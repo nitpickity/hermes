@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="366" viewBox="0 0 760 366" font-family="sans-serif" font-size="14" fill="#16324a">
+<rect width="100%" height="100%" fill="white"/>
+<text x="24" y="28" font-size="18">64 KiB sink throughput vs readers (GB/s)</text>
+<path d="M100 310.0h620" stroke="#ccd9e0"/><text x="93" y="315.0" text-anchor="end">0</text>
+<path d="M100 255.0h620" stroke="#ccd9e0"/><text x="93" y="260.0" text-anchor="end">26.6</text>
+<path d="M100 200.0h620" stroke="#ccd9e0"/><text x="93" y="205.0" text-anchor="end">53.2</text>
+<path d="M100 145.0h620" stroke="#ccd9e0"/><text x="93" y="150.0" text-anchor="end">79.8</text>
+<path d="M100 90.0h620" stroke="#ccd9e0"/><text x="93" y="95.0" text-anchor="end">106</text>
+<text x="105.0" y="337" text-anchor="middle">1</text>
+<text x="257.5" y="337" text-anchor="middle">10</text>
+<text x="410.0" y="337" text-anchor="middle">100</text>
+<text x="562.5" y="337" text-anchor="middle">300</text>
+<text x="715.0" y="337" text-anchor="middle">500</text>
+<text x="100" y="63" fill="#00756b">copy</text><polyline points="105.0,147.20192382734447 257.5,109.35088974663964 410.0,97.92840278136916 562.5,96.18926286195176 715.0,90.0" fill="none" stroke="#00756b" stroke-width="2.5" stroke-dasharray="none"/>
+<circle cx="105.0" cy="147.20192382734447" r="4" fill="#00756b"><title>78.698</title></circle>
+<circle cx="257.5" cy="109.35088974663964" r="4" fill="#00756b"><title>96.996</title></circle>
+<circle cx="410.0" cy="97.92840278136916" r="4" fill="#00756b"><title>102.518</title></circle>
+<circle cx="562.5" cy="96.18926286195176" r="4" fill="#00756b"><title>103.359</title></circle>
+<circle cx="715.0" cy="90.0" r="4" fill="#00756b"><title>106.350</title></circle>
+</svg>

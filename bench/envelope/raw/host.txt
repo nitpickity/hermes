@@ -1,0 +1,14 @@
+hw.memsize: 38654705664
+hw.ncpu: 12
+machdep.cpu.brand_string: Apple M3 Pro
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+binary: rustc
+commit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a
+commit-date: 2026-11-09
+host: aarch64-apple-darwin
+release: 1.100.0
+LLVM version: 23.1.5
+openjdk version "21.0.11" 2026-04-21
+OpenJDK Runtime Environment Homebrew (build 21.0.11)
+OpenJDK 64-Bit Server VM Homebrew (build 21.0.11, mixed mode, sharing)
+macOS-27.2.1-arm64-arm-64bit-Mach-O

@@ -1,0 +1,28 @@
+Bootstrap metadata: BootstrapMetadata(records=[ApiMessageAndVersion(FeatureLevelRecord(name='metadata.version', featureLevel=33) at version 0), ApiMessageAndVersion(FeatureLevelRecord(name='eligible.leader.replicas.version', featureLevel=1) at version 0), ApiMessageAndVersion(FeatureLevelRecord(name='group.version', featureLevel=1) at version 0), ApiMessageAndVersion(FeatureLevelRecord(name='share.version', featureLevel=2) at version 0), ApiMessageAndVersion(FeatureLevelRecord(name='streams.version', featureLevel=1) at version 0), ApiMessageAndVersion(FeatureLevelRecord(name='transaction.version', featureLevel=2) at version 0)], metadataVersionLevel=33, source=format command)
+Formatting dynamic metadata voter directory target/kafka-bench/run.8DrfrRKd/data with metadata.version 4.4-IV2.
+(name=hermes-bench, numPartitions=1, replicationFactor=1, replicasAssignments=null, configs={min.cleanable.dirty.ratio=0.15, segment.bytes=33554432, min.compaction.lag.ms=60000, cleanup.policy=compact})
+10000 keys, 82000000 raw bytes, 300 consumers, 1 publishers, 10s stages
+all snapshots verified in 4.503s
+tick 1000 1 1001 1002 1001 291699 966 0
+tick 1000 2 2005 2006 2005 583879 1938 0
+tick 1000 3 3003 3004 3004 896750 2972 0
+tick 1000 4 4001 4002 4002 1193790 3975 0
+tick 1000 5 5003 5004 5003 1494275 4974 0
+tick 1000 6 6003 6004 6003 1794130 5980 0
+tick 1000 7 7001 7002 7001 2090244 6962 0
+tick 1000 8 8000 8001 8001 2390574 7960 0
+tick 1000 9 9005 9006 9005 2696674 8980 0
+tick 1000 10 10000 10000 10000 2991380 9967 0
+1000/s: sent 9.999s, ack 10.025s, drained 10.033s; 3000000 verified deliveries; scheduled-to-decode ms: p50 30.03 p99 78.67 max 120.74
+tick 3300 1 1001 3304 3303 620820 2040 0
+tick 3300 2 2002 6610 6609 1255395 4170 0
+tick 3300 3 3001 9904 9904 1877175 6240 0
+tick 3300 4 4003 13211 13211 2507415 8340 0
+tick 3300 5 5001 16504 16485 3124425 10395 0
+tick 3300 6 6004 19815 19815 3752835 12495 0
+tick 3300 7 7005 23117 23115 4375470 14535 0
+tick 3300 8 8001 26406 26405 5001900 16650 0
+tick 3300 9 9002 29707 29706 5662845 18855 0
+tick 3300 10 10005 33000 33000 6308460 21000 0
+3300/s: sent 10.000s, ack 15.702s, drained 15.710s; 9900000 verified deliveries; scheduled-to-decode ms: p50 2917.37 p99 5637.64 max 5714.07
+Logs: target/kafka-bench/run.8DrfrRKd

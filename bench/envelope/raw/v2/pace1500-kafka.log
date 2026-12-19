@@ -1,0 +1,27 @@
+Bootstrap metadata: BootstrapMetadata(records=[ApiMessageAndVersion(FeatureLevelRecord(name='metadata.version', featureLevel=33) at version 0), ApiMessageAndVersion(FeatureLevelRecord(name='eligible.leader.replicas.version', featureLevel=1) at version 0), ApiMessageAndVersion(FeatureLevelRecord(name='group.version', featureLevel=1) at version 0), ApiMessageAndVersion(FeatureLevelRecord(name='share.version', featureLevel=2) at version 0), ApiMessageAndVersion(FeatureLevelRecord(name='streams.version', featureLevel=1) at version 0), ApiMessageAndVersion(FeatureLevelRecord(name='transaction.version', featureLevel=2) at version 0)], metadataVersionLevel=33, source=format command)
+Formatting dynamic metadata voter directory target/kafka-bench/run.gTecOSjK/data with metadata.version 4.4-IV2.
+(name=hermes-bench, numPartitions=1, replicationFactor=1, replicasAssignments=null, configs={segment.bytes=33554432, min.cleanable.dirty.ratio=0.15, cleanup.policy=compact, min.compaction.lag.ms=60000})
+10000 keys, 82000000 raw bytes, 100 consumers, 1 publishers, 10s stages
+all snapshots verified in 1.879s
+tick 2000 1 1003 2007 2006 179550 1995 15048
+tick 2000 2 2003 4007 4007 360090 4001 30060
+tick 2000 3 3000 6001 6001 539370 5993 45000
+tick 2000 4 4005 8011 8010 720000 8000 60080
+tick 2000 5 5000 10001 10001 899100 9990 75009
+tick 2000 6 6005 12011 12010 1079910 11999 90080
+tick 2000 7 7001 14003 14002 1259334 13987 105020
+tick 2000 8 8001 16003 16003 1439190 15991 120027
+tick 2000 9 9000 18001 18001 1619100 17990 135001
+tick 2000 10 10003 20000 20000 1799648 19989 151890
+slow caught 20000 10075
+slow caught 20000 10075
+slow caught 20000 10079
+slow caught 20000 10081
+slow caught 20000 10084
+slow caught 20000 10087
+slow caught 20000 10091
+slow caught 20000 10091
+slow caught 20000 10092
+slow caught 20000 10093
+2000/s: sent 10.000s, ack 10.001s, drained 10.007s; 1800000 verified deliveries; scheduled-to-decode ms: p50 5.14 p99 16.47 max 46.65
+Logs: target/kafka-bench/run.gTecOSjK

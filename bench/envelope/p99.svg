@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="366" viewBox="0 0 760 366" font-family="sans-serif" font-size="14" fill="#16324a">
+<rect width="100%" height="100%" fill="white"/>
+<text x="24" y="28" font-size="18">Scheduled-to-decode p99 vs subscribers at 4k/s (ms)</text>
+<path d="M100 310.0h620" stroke="#ccd9e0"/><text x="93" y="315.0" text-anchor="end">0</text>
+<path d="M100 255.0h620" stroke="#ccd9e0"/><text x="93" y="260.0" text-anchor="end">8.04</text>
+<path d="M100 200.0h620" stroke="#ccd9e0"/><text x="93" y="205.0" text-anchor="end">16.1</text>
+<path d="M100 145.0h620" stroke="#ccd9e0"/><text x="93" y="150.0" text-anchor="end">24.1</text>
+<path d="M100 90.0h620" stroke="#ccd9e0"/><text x="93" y="95.0" text-anchor="end">32.2</text>
+<text x="105.0" y="337" text-anchor="middle">1</text>
+<text x="308.33333333333337" y="337" text-anchor="middle">10</text>
+<text x="511.6666666666667" y="337" text-anchor="middle">100</text>
+<text x="715.0" y="337" text-anchor="middle">300</text>
+<text x="100" y="63" fill="#00756b">hermes</text><polyline points="105.0,300.3604723430702 308.33333333333337,299.74518334369174 511.6666666666667,295.0963331261653 715.0,260.70851460534493" fill="none" stroke="#00756b" stroke-width="2.5" stroke-dasharray="none"/>
+<circle cx="105.0" cy="300.3604723430702" r="4" fill="#00756b"><title>1.410</title></circle>
+<circle cx="308.33333333333337" cy="299.74518334369174" r="4" fill="#00756b"><title>1.500</title></circle>
+<circle cx="511.6666666666667" cy="295.0963331261653" r="4" fill="#00756b"><title>2.180</title></circle>
+<circle cx="715.0" cy="260.70851460534493" r="4" fill="#00756b"><title>7.210</title></circle>
+<text x="290" y="63" fill="#c14120">kafka</text><polyline points="105.0,225.84213797389683 308.33333333333337,225.9105034182722 511.6666666666667,216.95463020509635 715.0,90.0" fill="none" stroke="#c14120" stroke-width="2.5" stroke-dasharray="7 4"/>
+<circle cx="105.0" cy="225.84213797389683" r="4" fill="#c14120"><title>12.310</title></circle>
+<circle cx="308.33333333333337" cy="225.9105034182722" r="4" fill="#c14120"><title>12.300</title></circle>
+<circle cx="511.6666666666667" cy="216.95463020509635" r="4" fill="#c14120"><title>13.610</title></circle>
+<circle cx="715.0" cy="90.0" r="4" fill="#c14120"><title>32.180</title></circle>
+</svg>

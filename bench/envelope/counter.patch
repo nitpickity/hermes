@@ -1,0 +1,45 @@
+--- a/hermes-core/src/lib.rs
++++ b/hermes-core/src/lib.rs
+@@ -49,6 +49,7 @@
+     last: u32,
+     free: u32,
+     len: usize,
++    used: usize,
+     head: u64,
+     now: u64,
+ }
+@@ -72,6 +73,7 @@
+             slots,
+             bytes,
+             len: 0,
++            used: 0,
+             head: 0,
+             now,
+         })
+@@ -162,9 +164,8 @@
+             .map_or(0, |s| s.end as usize);
+         let pack = size > self.bytes.len() - start;
+         if pack {
+-            let used: usize = self.iter().map(|e| e.key.len() + e.value.len()).sum();
+             let credit = old.map_or(0, |i| self.slots[i as usize].size());
+-            if size > self.bytes.len() - used + credit {
++            if size > self.bytes.len() - self.used + credit {
+                 return Err(BytesFull);
+             }
+         }
+@@ -201,6 +202,7 @@
+             end: end as u32,
+         };
+         self.last = i;
++        self.used += size;
+         self.len += 1;
+         self.head = seq;
+         Ok(seq)
+@@ -230,6 +232,7 @@
+         }
+         self.slots[i as usize].next = self.free;
+         self.free = i;
++        self.used -= s.size();
+         self.len -= 1;
+     }
+ 

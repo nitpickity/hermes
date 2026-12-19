@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="366" viewBox="0 0 760 366" font-family="sans-serif" font-size="14" fill="#16324a">
+<rect width="100%" height="100%" fill="white"/>
+<text x="24" y="28" font-size="18">Aggregate payload vs subscribers at 4k/s (MB/s)</text>
+<path d="M100 310.0h620" stroke="#ccd9e0"/><text x="93" y="315.0" text-anchor="end">0</text>
+<path d="M100 255.0h620" stroke="#ccd9e0"/><text x="93" y="260.0" text-anchor="end">309</text>
+<path d="M100 200.0h620" stroke="#ccd9e0"/><text x="93" y="205.0" text-anchor="end">618</text>
+<path d="M100 145.0h620" stroke="#ccd9e0"/><text x="93" y="150.0" text-anchor="end">927</text>
+<path d="M100 90.0h620" stroke="#ccd9e0"/><text x="93" y="95.0" text-anchor="end">1.24e+03</text>
+<text x="105.0" y="337" text-anchor="middle">1</text>
+<text x="308.33333333333337" y="337" text-anchor="middle">10</text>
+<text x="511.6666666666667" y="337" text-anchor="middle">100</text>
+<text x="715.0" y="337" text-anchor="middle">300</text>
+<text x="100" y="63" fill="#00756b">hermes</text><polyline points="105.0,309.2653779184548 308.33333333333337,302.65502521182464 511.6666666666667,236.5641364221864 715.0,90.0" fill="none" stroke="#00756b" stroke-width="2.5" stroke-dasharray="none"/>
+<circle cx="105.0" cy="309.2653779184548" r="4" fill="#00756b"><title>4.127</title></circle>
+<circle cx="308.33333333333337" cy="302.65502521182464" r="4" fill="#00756b"><title>41.263</title></circle>
+<circle cx="511.6666666666667" cy="236.5641364221864" r="4" fill="#00756b"><title>412.552</title></circle>
+<circle cx="715.0" cy="90.0" r="4" fill="#00756b"><title>1235.928</title></circle>
+<text x="290" y="63" fill="#c14120">kafka</text><polyline points="105.0,309.2653779184548 308.33333333333337,302.668197500178 511.6666666666667,236.66666666666669 715.0,90.39445663501434" fill="none" stroke="#c14120" stroke-width="2.5" stroke-dasharray="7 4"/>
+<circle cx="105.0" cy="309.2653779184548" r="4" fill="#c14120"><title>4.127</title></circle>
+<circle cx="308.33333333333337" cy="302.668197500178" r="4" fill="#c14120"><title>41.189</title></circle>
+<circle cx="511.6666666666667" cy="236.66666666666669" r="4" fill="#c14120"><title>411.976</title></circle>
+<circle cx="715.0" cy="90.39445663501434" r="4" fill="#c14120"><title>1233.712</title></circle>
+</svg>

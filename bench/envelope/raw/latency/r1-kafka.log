@@ -1,0 +1,8 @@
+Bootstrap metadata: BootstrapMetadata(records=[ApiMessageAndVersion(FeatureLevelRecord(name='metadata.version', featureLevel=33) at version 0), ApiMessageAndVersion(FeatureLevelRecord(name='eligible.leader.replicas.version', featureLevel=1) at version 0), ApiMessageAndVersion(FeatureLevelRecord(name='group.version', featureLevel=1) at version 0), ApiMessageAndVersion(FeatureLevelRecord(name='share.version', featureLevel=2) at version 0), ApiMessageAndVersion(FeatureLevelRecord(name='streams.version', featureLevel=1) at version 0), ApiMessageAndVersion(FeatureLevelRecord(name='transaction.version', featureLevel=2) at version 0)], metadataVersionLevel=33, source=format command)
+Formatting dynamic metadata voter directory target/kafka-bench/run.5m0FlsDr/data with metadata.version 4.4-IV2.
+(name=hermes-bench, numPartitions=1, replicationFactor=1, replicasAssignments=null, configs={min.compaction.lag.ms=10000, segment.bytes=33554432, min.cleanable.dirty.ratio=0.15, cleanup.policy=compact})
+10000 keys, 10320000 raw bytes, 1 consumers, 1 publishers, 5s stages
+all snapshots verified in 0.066s
+500/s: sent 4.998s, ack 4.999s, drained 5.000s; 2500 verified deliveries; scheduled-to-decode ms: p50 0.81 p99 4.12 max 11.29
+4000/s: sent 5.000s, ack 5.000s, drained 5.000s; 20000 verified deliveries; scheduled-to-decode ms: p50 0.20 p99 4.49 max 21.89
+Logs: target/kafka-bench/run.5m0FlsDr
