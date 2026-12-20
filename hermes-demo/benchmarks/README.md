@@ -1,6 +1,7 @@
 # Single-writer scaling on Linux loopback
 
-These results predate mandatory in-stream recovery. The original inline
+For the current broker, see [Why the broker uses poll](#why-the-broker-uses-poll).
+Earlier measurements predate mandatory in-stream recovery. The original inline
 baseline bypassed the outbound queue. Today the default runs one worker
 inline, and `IO_WORKERS=4` runs four dedicated outbound threads. The commands
 below exercise the current code with the historical workloads.
@@ -109,7 +110,8 @@ rejoins and ring overrun before adopting workers.
 A level-triggered epoll experiment updated interests as sockets switched
 between idle and writable. It averaged 29,668 puts/s at 64 readers against
 31,738 for poll. It also trailed at 16 and 256. Nearly every reader needed
-each update. Mostly idle connections could give a different result.
+each update. A [later experiment](#why-the-broker-uses-poll) tested
+edge-triggered epoll under both active and idle workloads.
 
 ## Paced 4 KiB broadcasts
 
@@ -234,3 +236,57 @@ other connections. This run does not isolate a cause for the timeout.
 The deterministic FIFO test separately forces a full queue, checks that
 a second worker keeps receiving, then drains the first without another
 publication. A ring overrun still requires the affected worker to rejoin.
+
+## Why the broker uses poll
+
+Keep `poll` for the current broadcast workload. Every live subscriber needs
+each update, so workers visit every socket even when the kernel tracks
+readiness for them. With `poll`, a worker can stop at its byte budget and
+check readiness again next turn. Edge-triggered epoll requires the worker
+to remember which sockets can still make progress.
+
+We tested that tradeoff at commit `2578d2b` on Linux 6.13.5, x86-64, Ryzen 7
+4800HS. A temporary prototype changed only outbound readiness. It registered
+each live socket once with `EPOLLET`, kept it writable across short writes
+and budget limits, and cleared that state on `WouldBlock` until the next
+writable event. Both versions scanned peers and used the same retry interval.
+The writer still used `poll` for publishers, joins and recovery. This test
+did not measure Mio, Tokio or a design that skips idle peers entirely.
+
+### Active delivery
+
+The [per-run data](poll-vs-epoll.csv) covers four paired rounds on loopback,
+alternating which version ran first. Each value below is the median of
+four runs. The [driver](../examples/scale.rs) validated sequence, key and
+4 KiB value at every subscriber.
+
+With 64 readers and one inline worker, unpaced batches of 64 over 1.5 seconds
+delivered **9,117 puts/s with poll and 9,178 with epoll**. The 0.7% difference
+was smaller than the variation between runs. In a separate unpaced trial
+with four workers, both versions sent `Reset` to all 64 readers. The driver
+requires uninterrupted delivery, so those trials yielded no throughput result.
+
+For paced traffic, the table shows the median time per publication until
+**all readers** verified it. One worker ran inline. Four ran on dedicated
+threads. The 1,000-reader runs lasted three seconds and the 10,000-reader
+runs lasted two seconds, plus time to drain outstanding updates.
+
+| Readers | Puts/s | Workers | poll | Edge-triggered epoll |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 100 | 1 | 13.12 ms | 10.76 ms |
+| 1,000 | 100 | 4 | 6.57 ms | 6.45 ms |
+| 10,000 | 10 | 1 | 241.43 ms | 230.47 ms |
+| 10,000 | 10 | 4 | 40.69 ms | 43.06 ms |
+
+All paced runs delivered every publication. The inline worker needed extra
+drain time at 10,000 readers. Four workers finished within both publishing
+windows with either API. These short runs show no consistent advantage
+for edge-triggered epoll across worker counts.
+
+### Idle connections
+
+With 4,096 subscribers connected through Ready and no publications, broker
+CPU fell from **1.84% to 0.13% of one core**. We measured two three-second
+samples per API with one inline worker, reversing the order for the second
+pair. Revisit epoll if idle CPU becomes material or selective subscriptions
+let workers skip most sockets on each update.

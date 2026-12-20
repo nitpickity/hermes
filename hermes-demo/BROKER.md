@@ -88,8 +88,11 @@ acknowledgements remain independent of subscriber delivery.
 
 ## Scheduling
 
-One writer owns one topic. Linux `poll` waits for socket readiness. The
-thread visits each connection once per turn, so scanning costs grow with
+One writer owns one topic. The broker [uses Linux `poll`](benchmarks/README.md#why-the-broker-uses-poll)
+because each broadcast needs every live socket. Edge-triggered epoll saved
+idle CPU but showed no consistent advantage during active fanout.
+
+Each thread visits its connections once per turn, so scanning costs grow with
 connection count, including idle connections. Sockets request write readiness
 only while bytes are pending. A turn performs the following work.
 
