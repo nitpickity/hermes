@@ -1,5 +1,5 @@
 //! Linux poll(2) and process shutdown signals. Keep the ABI boundary here.
-//! For the epoll comparison, see hermes-demo/benchmarks/README.md#why-the-broker-uses-poll.
+//! For the epoll comparison, see hermes-broker/benchmarks/README.md#why-the-broker-uses-poll.
 #![allow(unsafe_code)]
 use std::ffi::{c_int, c_short, c_ulong};
 use std::io;

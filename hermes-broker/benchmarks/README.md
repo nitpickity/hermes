@@ -159,7 +159,7 @@ setup. All six timed runs began with the full set of subscribers ready.
 
 These initial measurements predate [worker backpressure](#worker-backpressure).
 
-The broker now supports [optional outbound threads](../BROKER.md#outbound-workers).
+The broker now supports [optional outbound threads](../README.md#outbound-workers).
 This implementation uses independent socket positions and bounded queues.
 It replaces the experimental lockstep approach for these measurements.
 

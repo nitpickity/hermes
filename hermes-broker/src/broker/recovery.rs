@@ -91,7 +91,7 @@ impl Subscriber {
         Ok(())
     }
 
-    pub(super) fn write_resumable(
+    pub(crate) fn write_resumable(
         &mut self,
         tx: &Fanout<'_>,
         image: Option<&Snapshot>,
@@ -114,7 +114,7 @@ impl Subscriber {
             return Ok(());
         }
         let Position::Live(reader) = &mut self.position else {
-            return self.step(tx, image, budget);
+            return self.write_snapshot(image, budget);
         };
         let mut end = *reader;
         stage(tx, &mut end, scratch)?;
@@ -231,7 +231,16 @@ mod tests {
                         matches!(rx.try_recv(), Err(TryRecvError::Empty))
                     })
                 });
-                read(&mut reader, Frame::Ready { head: 0 });
+                let mut replica_slots = [Slot::default(); 6];
+                let mut bytes = [0; 12];
+                let mut replica =
+                    hermes_client::Replica::new(&mut replica_slots, &mut bytes, 0).unwrap();
+                let mut receive = |replica: &mut hermes_client::Replica<'_>,
+                                   expected: Frame<'_>| {
+                    read(&mut reader, expected);
+                    replica.apply(expected, 0).unwrap();
+                };
+                receive(&mut replica, Frame::Ready { head: 0 });
                 let mut publish = |frames: &[Frame<'_>]| {
                     let bytes: Vec<_> = frames.iter().flat_map(|f| wire(*f)).collect();
                     writer.write_all(&bytes).unwrap();
@@ -240,15 +249,19 @@ mod tests {
                     assert_eq!(acks, vec![0; frames.len()]);
                 };
                 publish(&[put(0, b"a")]);
-                read(&mut reader, put(1, b"a"));
+                receive(&mut replica, put(1, b"a"));
                 // Two frames in one read exceed retention. The old key
                 // disappears during the gap and must not survive rebuilding.
                 publish(&[Frame::Delete { seq: 0, key: b"a" }, put(0, b"b")]);
-                read(&mut reader, Frame::Reset);
-                read(&mut reader, put(3, b"b"));
-                read(&mut reader, Frame::Ready { head: 3 });
+                receive(&mut replica, Frame::Reset);
+                receive(&mut replica, put(3, b"b"));
+                assert_eq!(replica.get(b"a"), Some(&b"v"[..]));
+                assert_eq!(replica.get(b"b"), None);
+                receive(&mut replica, Frame::Ready { head: 3 });
+                assert_eq!(replica.get(b"a"), None);
+                assert_eq!(replica.get(b"b"), Some(&b"v"[..]));
                 publish(&[put(0, b"c")]);
-                read(&mut reader, put(4, b"c"));
+                receive(&mut replica, put(4, b"c"));
                 // A second immediate overrun cannot spin on snapshot builds.
                 publish(&[put(0, b"a"), put(0, b"b")]);
                 assert_eq!(reader.read(&mut [0]).unwrap(), 0);

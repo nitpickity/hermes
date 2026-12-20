@@ -1,6 +1,6 @@
 //! Linux loopback benchmark. Build hermes-broker in the same profile first.
+use hermes_broker::MAX_FRAME;
 use hermes_core::{Cursor, Entry, Frame, HEADER};
-use hermes_demo::MAX_FRAME;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};

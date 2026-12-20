@@ -1,8 +1,10 @@
 [package]
-name = "hermes-demo"
+name = "hermes-broker"
 version = "0.1.0"
 edition = "2024"
-default-run = "hermes-demo"
 
 [dependencies]
 hermes-core = { path = "../hermes-core" }
+
+[dev-dependencies]
+hermes-client = { path = "../hermes-client" }

@@ -1,15 +1,28 @@
-# Hermes TCP demo
+# Hermes client
 
-Run the self-contained example or start a single-topic server.
+`hermes-client` is a Sans-I/O Rust library. It uses `no_std`, borrows its
+storage and depends only on [hermes-core](../hermes-core/README.md).
+The host supplies transport, framing via `Frame::decode` and Unix time.
+See the [TCP adapter](../hermes-broker/examples/support/mod.rs) and
+[complete demo](../hermes-broker/examples/demo.rs).
 
 ```sh
-cargo run -p hermes-demo
-cargo run --release -p hermes-demo -- serve 127.0.0.1:7700 127.0.0.1:7701
+cargo run -p hermes-broker --example demo
 ```
 
-The two addresses are optional. The defaults above accept publishers on
-port 7700 and subscribers on port 7701. Use a trusted network. Traffic is
-plaintext and the demo has no authentication or persistence.
+- **Publisher.** Construct `Batch` with a byte slice. Append puts and
+  deletes. A command that exceeds the remaining space leaves the batch
+  intact. `finish()` returns the bytes and a `Replies` tracker. Send once
+  and feed each reply byte to `accept()` in order. If transport fails,
+  `pending()` counts the outcomes still unknown. For large batches, read
+  replies concurrently so neither socket direction blocks the other.
+- **Replica.** Give `Replica::new` slot and payload buffers sized for two
+  views. Each half must fit one replica, including [expiry overlap](../hermes-core/FANOUT.md#expiry-and-replica-capacity).
+  Pass complete frames to `apply` and call `advance` while idle. Supply
+  nondecreasing Unix seconds. `head()` is absent until the first Ready.
+  During recovery `is_live()` is false and `get` reads the last complete
+  view with local expiry. On error, drop the replica and reconnect with
+  fresh state. The same buffers can be reused.
 
 ## Wire format
 
@@ -27,11 +40,11 @@ tag:u8  sequence:u64  expires_at:u64  key_len:u32  value_len:u32  key  value
 | 3 | Ready | Sequence is the snapshot head. Expiry and both lengths are zero. |
 | 4 | Reset | Subscriber only. All 24 bytes after the tag are zero. |
 
-The Linux broker uses [in-stream recovery](BROKER.md#recovering-without-reconnecting). The reference demo closes lagged connections.
+The Linux broker uses [in-stream recovery](../hermes-broker/README.md#recovering-without-reconnecting).
 
 ## Publish
 
-Send puts and deletes with sequence zero. The maximum frame size is
+Send puts and deletes with sequence zero. The default maximum frame size is
 65,536 bytes including the header. Each command returns one byte in order.
 `0` means accepted in RAM and `1` means rejected. Deleting a missing key
 succeeds without publishing a change.
@@ -67,16 +80,4 @@ the outcome unknown. Idle publisher connections time out after 60 seconds.
 The writer builds one [shared snapshot](../hermes-core/FANOUT.md#sharing-a-snapshot).
 Each socket drains it independently. The cache can be reused for 30 seconds
 and stays available longer while readers drain it, provided its continuation
-is still in the ring. In the demo, a reader that loses its position must reconnect.
-
-## Server resources
-
-The `serve` command allocates a 1.2 GB payload arena, 400,000 slots and a
-64 MiB ring. Budget additional memory for the snapshot, publisher buffers
-and sockets. The snapshot reservation covers live payload bytes, one header
-per live key, one full ring of replay and the final `Ready` header.
-
-The [demo](src/lib.rs) admits up to 32 publishers and 512 subscribers.
-Each publisher gets a 1 MiB receive buffer. The writer budgets 256 scan
-steps and 256 KiB of staging per turn. The library derives its capacities
-from caller-owned buffers.
+is still in the ring.

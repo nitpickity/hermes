@@ -33,16 +33,18 @@ Restarting the process loses the topic.
 
 ## Try it
 
-Run a publisher and two subscribers over local TCP with Rust and Cargo.
+On Linux, run the [self-contained demo](hermes-broker/examples/demo.rs).
+It starts the broker, publishes a batch and follows the topic with two
+independent client replicas over loopback TCP.
 
 ```sh
-cargo run -p hermes-demo
+cargo run -p hermes-broker --example demo
 ```
 
 Both subscribers receive the latest value of `a`, then a live put and a
-delete. The demo checks the frames and exits.
+delete. The demo checks both replicas and exits.
 
-On Linux, start the [single-writer TCP broker](hermes-demo/BROKER.md)
+On Linux, start the [single-writer TCP broker](hermes-broker/README.md)
 on loopback ports 7700 and 7701.
 
 ```sh
@@ -54,10 +56,11 @@ cargo run --release --bin hermes-broker
 | Crate | Role |
 |---|---|
 | [hermes-core](hermes-core/README.md) | Storage and Sans-I/O replication. `no_std`, no allocation, no unsafe code, no dependencies. The caller supplies buffers and time. |
-| [hermes-demo](hermes-demo/README.md) | TCP example. Owns the sockets, clock, buffers and writer loop. |
+| [hermes-client](hermes-client/README.md) | Bounded publisher batches, ordered replies and subscriber replicas. `no_std` with caller-owned storage. |
+| [hermes-broker](hermes-broker/README.md) | Linux TCP server, single writer, outbound workers, examples and benchmarks. |
 
 See the [storage contract](SPEC.md), [fanout guide](hermes-core/FANOUT.md)
-and [wire format](hermes-demo/README.md#wire-format).
+and [wire format](hermes-client/README.md#wire-format).
 
 ## Check the workspace
 

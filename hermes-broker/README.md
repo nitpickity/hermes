@@ -8,10 +8,16 @@ mutation was accepted in RAM. Stopping the process loses all state.
 cargo run --release --bin hermes-broker
 ```
 
-The broker uses the [demo protocol](README.md#wire-format). Publish on
+The broker uses the [Hermes wire format](../hermes-client/README.md#wire-format). Publish on
 `127.0.0.1:7700` and subscribe on `127.0.0.1:7701`. Set `--publish IP:PORT`
 and `--subscribe IP:PORT` to change the listeners. Port zero selects a free
 port. The broker prints both addresses on stderr.
+
+The [demo](examples/demo.rs) runs this same broker on ephemeral ports with
+one publisher and two replicas. Run `cargo run -p hermes-broker --example demo`
+to check the full exchange. To embed the broker, `hermes_broker::serve`
+takes two bound listeners, a caller-owned `Fanout` and a shutdown predicate.
+It uses the default I/O limits. The CLI also offers startup configuration.
 
 ## Recovering without reconnecting
 
@@ -21,7 +27,7 @@ the broker and the [example reader](examples/resync.rs).
 
 ```sh
 cargo run --release --bin hermes-broker
-cargo run --release -p hermes-demo --example resync
+cargo run --release -p hermes-broker --example resync
 ```
 
 When a live reader loses its place, the broker finishes any partially
@@ -157,7 +163,7 @@ can affect latency. The byte budget provides no wall-clock guarantee.
 
 ```sh
 cargo build --release --bin hermes-broker
-python3 hermes-demo/examples/broker_load.py
+python3 hermes-broker/examples/broker_load.py
 ```
 
 The script starts fresh brokers on ephemeral ports. It compares 64,000 puts

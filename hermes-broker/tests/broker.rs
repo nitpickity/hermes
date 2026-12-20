@@ -1,5 +1,5 @@
+use hermes_broker::{now, serve};
 use hermes_core::{Entry, Fanout, Frame, HEADER, Log, Ring, Slot};
-use hermes_demo::{now, serve};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
@@ -93,7 +93,7 @@ fn stalled_socket_does_not_hold_up_a_shared_join_or_live_delivery() {
     let mut writer = connect(&publishers);
     // Leave the first socket unread for a 16 MiB image and one live mutation.
     const KEYS: usize = 256;
-    const SIZE: usize = hermes_demo::MAX_FRAME - HEADER - 4;
+    const SIZE: usize = hermes_broker::MAX_FRAME - HEADER - 4;
     let mut slots = vec![Slot::default(); KEYS];
     let mut arena = vec![0; KEYS * (SIZE + 4)];
     let mut ring = [0; HEADER + 4];
@@ -104,7 +104,7 @@ fn stalled_socket_does_not_hold_up_a_shared_join_or_live_delivery() {
     }
     let tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
     let read_snapshot = |client: &mut TcpStream| {
-        let mut buf = vec![0; hermes_demo::MAX_FRAME];
+        let mut buf = vec![0; hermes_broker::MAX_FRAME];
         for key in 0..KEYS as u32 {
             client.read_exact(&mut buf).unwrap();
             assert!(matches!(Frame::decode(&buf).unwrap(),

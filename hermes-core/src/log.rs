@@ -111,6 +111,12 @@ impl<'a> Log<'a> {
         })
     }
 
+    /// Consume the log and recover its caller-owned buffers for reuse.
+    /// The bytes are not erased. Pass both buffers to `Log::new` before reuse.
+    pub fn into_storage(self) -> (&'a mut [Slot], &'a mut [u8]) {
+        (self.slots, self.arena)
+    }
+
     pub fn head(&self) -> u64 {
         self.head_seq
     }

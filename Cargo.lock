@@ -3,12 +3,20 @@
 version = 4
 
 [[package]]
-name = "hermes-core"
+name = "hermes-broker"
 version = "0.1.0"
+dependencies = [
+ "hermes-client",
+ "hermes-core",
+]
 
 [[package]]
-name = "hermes-demo"
+name = "hermes-client"
 version = "0.1.0"
 dependencies = [
  "hermes-core",
 ]
+
+[[package]]
+name = "hermes-core"
+version = "0.1.0"

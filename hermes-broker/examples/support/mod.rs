@@ -1,0 +1,56 @@
+//! Blocking TCP adapter shared by the demo and the standalone reader.
+use hermes_broker::{MAX_FRAME, now};
+use hermes_client::Replica;
+use hermes_core::Frame;
+use std::io::{self, Read};
+use std::net::TcpStream;
+
+pub struct Reader {
+    socket: TcpStream,
+    buffer: Vec<u8>,
+    used: usize,
+    time: u64,
+}
+
+impl Reader {
+    pub fn new(socket: TcpStream) -> Self {
+        Self {
+            socket,
+            buffer: vec![0; MAX_FRAME],
+            used: 0,
+            time: now(),
+        }
+    }
+
+    /// Keep a partial frame across reads, including idle timeouts.
+    pub fn read(&mut self, replica: &mut Replica<'_>) -> io::Result<Option<u64>> {
+        if self.used == self.buffer.len() {
+            return Err(io::Error::other("frame exceeds reader capacity"));
+        }
+        let result = self.socket.read(&mut self.buffer[self.used..]);
+        self.time = self.time.max(now());
+        replica.advance(self.time).map_err(invalid)?;
+        match result {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => self.used += n,
+            Err(e) => return Err(e),
+        }
+        let mut ready = None;
+        let mut input = &self.buffer[..self.used];
+        while let Some((frame, rest)) = Frame::decode(input).map_err(invalid)? {
+            replica.apply(frame, self.time).map_err(invalid)?;
+            if let Frame::Ready { head } = frame {
+                ready = Some(head);
+            }
+            input = rest;
+        }
+        let left = input.len();
+        self.buffer.copy_within(self.used - left..self.used, 0);
+        self.used = left;
+        Ok(ready)
+    }
+}
+
+pub fn invalid(error: impl std::fmt::Debug) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}"))
+}

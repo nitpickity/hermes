@@ -9,8 +9,8 @@ Keep `no_std`, caller-owned buffers, no allocation, no unsafe code and no extern
 - [x] Implement [rolling snapshots, replay and live delivery](hermes-core/FANOUT.md).
 - [x] Review the public API. Keep join phases private. Release a reader only after staging `Ready`.
 - [x] Test convergence, lag recovery and clock skew with [deterministic simulations](hermes-core/tests/simulation.rs).
-- [x] Provide a [TCP demo](hermes-demo/README.md) with shared snapshots.
-- [x] Force snapshot allocation failure in the demo and broker with a live reader and an active publisher. Reject the new join. Verify acknowledged data, continued delivery and a successful retry.
+- [x] Provide a [TCP demo](hermes-broker/examples/demo.rs) with shared snapshots.
+- [x] Force snapshot allocation failure in the broker with a live reader and an active publisher. Reject the new join. Verify acknowledged data, continued delivery and a successful retry.
 
 ## Optional persistence
 
@@ -44,21 +44,22 @@ Keep compression outside `hermes-core`. Use raw transport as the baseline.
 
 ## Production client
 
-- [ ] Build a Sans-I/O client with caller-supplied buffers. Test a TCP adapter against `hermes-demo`.
-- [ ] Batch publications. Match acknowledgements in order. Report unknown outcomes after disconnect.
-- [ ] Rebuild a private replica. Expose it at `Ready`. Apply consecutive updates and advance local time while idle.
-- [ ] Restart from an empty replica after disconnect, lag, invalid order or failed application of an update.
+- [x] Build a Sans-I/O client with caller-supplied buffers. Test a TCP adapter against `hermes-broker`.
+- [x] Batch publications. Match acknowledgements in order. Report unknown outcomes after disconnect.
+- [x] Rebuild a private replica. Expose it at `Ready`. Apply consecutive updates and advance local time while idle.
+- [x] Rebuild on `Reset` while keeping the previous view visible until `Ready`.
+- [ ] Automate reconnect with an empty replica after disconnect, invalid order or failed application of an update.
 
 ## Production broker
 
-Start with one shard and one writer. Keep `hermes-demo` as a reference implementation.
+Keep one shard and one writer. The [demo](hermes-broker/examples/demo.rs) runs the broker and two client replicas.
 
 - [x] Set frame, ring, arena and slot limits at startup. Reject inconsistent limits and overflow before accepting writes.
 - [x] Separate connection limits, receive buffer size and per-turn work budgets.
 - [x] Use non-blocking I/O. Bound pending work and isolate stalled or failed connections.
 - [x] Run the same outbound worker inline or on dedicated threads. Share immutable batches.
 - [x] Recover lagged live readers with `Reset`, a fresh snapshot and `Ready` on the same connection.
-- [x] Measure publication rate, acknowledgement latency and fanout on [loopback](hermes-demo/benchmarks/README.md).
+- [x] Measure publication rate, acknowledgement latency and fanout on [loopback](hermes-broker/benchmarks/README.md).
 - [ ] Measure reader lag and snapshot retries under sustained load.
 - [x] Test graceful shutdown with outstanding acknowledgements.
 

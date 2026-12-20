@@ -143,3 +143,15 @@ fn stale_scan_cannot_read_a_free_slot_after_storage_reuse() {
     assert!(matches!(log.step(&mut scan), Step::Seek | Step::Done));
     assert!(matches!(log.step(&mut scan), Step::Done));
 }
+
+#[test]
+fn consumed_log_returns_reusable_storage() {
+    let mut slots = [Slot::default()];
+    let mut bytes = [0; 2];
+    let mut log = Log::new(&mut slots, &mut bytes, 10).unwrap();
+    log.put(b"a", b"v", 11).unwrap();
+    let (slots, bytes) = log.into_storage();
+    let mut next = Log::new(slots, bytes, 0).unwrap();
+    assert_eq!(next.get(b"a"), None);
+    assert_eq!(next.put(b"b", b"v", 1), Ok(1));
+}

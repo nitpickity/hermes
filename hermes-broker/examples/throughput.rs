@@ -1,6 +1,6 @@
 //! Loopback fanout throughput: readers, writes, optional target writes/s (0 = burst).
+use hermes_broker::{now, serve};
 use hermes_core::{Entry, Fanout, Frame, HEADER, Log, Ring, Slot};
-use hermes_demo::{now, serve};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{

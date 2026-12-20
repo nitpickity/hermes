@@ -175,12 +175,12 @@ already sent. Repeated restarts can make total scan work quadratic.
 
 ## Sharing a snapshot
 
-The TCP demo stages one scan into a shared buffer. Each socket drains
+The TCP broker stages one scan into a shared buffer. Each socket drains
 the available prefix at its own pace. A reader that reaches the end of
 the prefix waits for more bytes until it has received `Ready`. A stalled
 reader cannot hold up the scan.
 
-The demo limits TCP input to 64 KiB per frame. A preloaded entry can
+The default TCP frame limit is 64 KiB. A preloaded entry can
 exceed the 256 KiB staging budget. In that case the writer makes space
 over several turns, then copies the complete frame in one step.
 
@@ -199,7 +199,7 @@ can use a single frame buffer instead.
 ## Try it
 
 ```sh
-cargo run -p hermes-demo
+cargo run -p hermes-broker --example demo
 cargo test -p hermes-core --test simulation
 ```
 
@@ -207,4 +207,4 @@ The [simulation](tests/simulation.rs) checks snapshots and live updates
 against a reference map using explicit time and byte budgets. The clock
 skew cases also apply frames to a fixed-capacity `Log`.
 
-See the [TCP demo](../hermes-demo/README.md#wire-format) for the frame layout.
+See the [client guide](../hermes-client/README.md#wire-format) for the frame layout.
