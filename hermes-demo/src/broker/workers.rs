@@ -1,0 +1,911 @@
+//! The writer hands off sockets only at the ring head. A worker's FIFO
+//! orders those handoffs relative to subsequent immutable byte batches.
+use super::*;
+use std::collections::VecDeque;
+use std::io::IoSlice;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::thread::{self, JoinHandle};
+
+const MAX_SLICES: usize = 32;
+
+type Batch = Arc<Vec<u8>>;
+enum Message {
+    Join(TcpStream, Option<Instant>),
+    Data(Batch),
+}
+
+#[derive(Default)]
+struct State {
+    // Includes sockets queued for handoff.
+    active: AtomicUsize,
+    // The writer sets this before sending data. Only the worker that
+    // consumed that message can return the credit.
+    busy: AtomicBool,
+    // Stop sending until the worker has discarded the discontinuous stream.
+    lost: AtomicBool,
+}
+
+struct Worker {
+    returned: mpsc::Receiver<Subscriber>,
+    // First byte not yet queued for this worker.
+    cursor: Option<Reader>,
+    state: Arc<State>,
+    capacity: usize,
+    send: mpsc::SyncSender<Message>,
+    runner: Runner,
+}
+
+enum Runner {
+    Inline(Output, mpsc::Receiver<Message>),
+    Thread(JoinHandle<()>),
+}
+
+#[derive(Default)]
+pub(super) struct Workers {
+    workers: Vec<Worker>,
+    pool: Vec<Batch>,
+    next: usize,
+}
+
+pub(super) fn layout(l: &Limits) -> io::Result<(usize, usize)> {
+    if l.workers == 0 || l.workers > l.subscribers || l.queue == 0 {
+        return Err(invalid("invalid worker count or queue length"));
+    }
+    // Each worker can hold a history and one outstanding data message.
+    // One further slot is always exclusively available to the writer.
+    let slots = l
+        .queue
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(l.workers))
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| invalid("worker queue overflow"))?;
+    let chunk = l.budget.max(l.frame).min(l.ring);
+    Ok((slots, chunk))
+}
+
+impl Workers {
+    pub(super) fn start(l: &Limits) -> io::Result<Self> {
+        let mut group = Self {
+            workers: Vec::new(),
+            pool: Vec::new(),
+            next: 0,
+        };
+        let (slots, chunk) = layout(l)?;
+        group.pool.try_reserve_exact(slots)?;
+        for _ in 0..slots {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(chunk)?;
+            group.pool.push(Arc::new(bytes));
+        }
+        group.workers.try_reserve_exact(l.workers)?;
+        for i in 0..l.workers {
+            let capacity = l.subscribers / l.workers + usize::from(i < l.subscribers % l.workers);
+            let (mut output, returned) = Output::new(capacity, l.queue, l.budget)?;
+            let state = Arc::new(State::default());
+            let (send, recv) = mpsc::sync_channel(l.queue);
+            let runner = if l.workers == 1 {
+                Runner::Inline(output, recv)
+            } else {
+                let shared = state.clone();
+                Runner::Thread(thread::Builder::new().spawn(move || output.run(recv, &shared))?)
+            };
+            group.workers.push(Worker {
+                returned,
+                cursor: None,
+                state,
+                capacity,
+                send,
+                runner,
+            });
+        }
+        Ok(group)
+    }
+
+    // Returning sockets keep their admission slot until the writer takes
+    // ownership, including while they are queued for the writer.
+    pub(super) fn reclaim(&self, clients: &mut Vec<Subscriber>) {
+        for w in &self.workers {
+            while let Ok(client) = w.returned.try_recv() {
+                clients.push(client);
+                w.state.active.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    pub(super) fn active(&self) -> usize {
+        self.workers
+            .iter()
+            .map(|w| w.state.active.load(Ordering::Acquire))
+            .sum()
+    }
+
+    pub(super) fn handoff(&mut self, clients: &mut Vec<Subscriber>, tx: &Fanout<'_>) {
+        let mut i = 0;
+        'handoff: while i < clients.len() {
+            let Position::Live(reader) = clients[i].position else {
+                i += 1;
+                continue;
+            };
+            if clients[i].has_tail() || !tx.pending(&reader).is_ok_and(|bytes| bytes.is_empty()) {
+                i += 1;
+                continue;
+            }
+            // A full handoff queue leaves this socket on the writer until the
+            // next time it catches up. No change of owner mid-batch.
+            let mut client = clients.swap_remove(i);
+
+            for _ in 0..self.workers.len() {
+                let index = self.next;
+                self.next = (self.next + 1) % self.workers.len();
+                let worker = &mut self.workers[index];
+                if worker.state.lost.load(Ordering::Acquire)
+                    || worker.cursor.is_some_and(|position| position != reader)
+                    || worker.state.active.load(Ordering::Acquire) >= worker.capacity
+                {
+                    continue;
+                }
+                worker.state.active.fetch_add(1, Ordering::AcqRel);
+                match worker
+                    .send
+                    .try_send(Message::Join(client.socket, client.recovery.last))
+                {
+                    Ok(()) => {
+                        worker.cursor = Some(reader);
+                        continue 'handoff;
+                    }
+                    Err(e) => {
+                        worker.state.active.fetch_sub(1, Ordering::AcqRel);
+                        let msg = match e {
+                            mpsc::TrySendError::Full(m) | mpsc::TrySendError::Disconnected(m) => m,
+                        };
+                        if let Message::Join(socket, _) = msg {
+                            client.socket = socket
+                        } else {
+                            return;
+                        }
+                    }
+                }
+            }
+            clients.push(client);
+            break;
+        }
+    }
+
+    // The writer schedules an inline worker without waiting on its inbox.
+    // The returned delay bounds the next poll when a socket needs more work.
+    pub(super) fn pump(&mut self) -> i32 {
+        if let [worker] = self.workers.as_mut_slice()
+            && let Runner::Inline(output, recv) = &mut worker.runner
+        {
+            return output
+                .turn(recv, &worker.state, Duration::ZERO)
+                .map_or(100, |delay| delay.as_millis() as i32);
+        }
+        100
+    }
+
+    pub(super) fn distribute(&mut self, tx: &Fanout<'_>) -> bool {
+        // A busy worker leaves its backlog in the ring. Never make another
+        // copy just to retry a full queue. Workers at the same position share
+        // the next chunk even when another worker is behind.
+        for i in 0..self.workers.len() {
+            let worker = &mut self.workers[i];
+            let Some(start) = worker.cursor else { continue };
+            if worker.state.active.load(Ordering::Acquire) == 0 {
+                worker.cursor = None;
+                continue;
+            }
+            match tx.pending(&start) {
+                Err(_) => {
+                    worker.invalidate();
+                    continue;
+                }
+                Ok(bytes) if bytes.is_empty() || worker.state.busy.load(Ordering::Acquire) => {
+                    continue;
+                }
+                Ok(_) => {}
+            }
+            let mut end = start;
+            let Some(batch) = stage(&mut self.pool, tx, &mut end) else {
+                worker.invalidate();
+                continue;
+            };
+            for worker in &mut self.workers[i..] {
+                if worker.cursor != Some(start) || worker.state.busy.load(Ordering::Acquire) {
+                    continue;
+                }
+                worker.state.busy.store(true, Ordering::Release);
+                match worker.send.try_send(Message::Data(batch.clone())) {
+                    Ok(()) => worker.cursor = Some(end),
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        worker.state.busy.store(false, Ordering::Release)
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => worker.invalidate(),
+                }
+            }
+        }
+        self.workers.iter().any(|w| {
+            w.cursor
+                .is_some_and(|r| tx.pending(&r).is_ok_and(|bytes| !bytes.is_empty()))
+        })
+    }
+}
+
+impl Worker {
+    fn invalidate(&mut self) {
+        self.cursor = None;
+        self.state.lost.store(true, Ordering::Release);
+    }
+}
+
+fn stage<'a>(pool: &'a mut [Batch], tx: &Fanout<'_>, reader: &mut Reader) -> Option<&'a Batch> {
+    let batch = pool.iter_mut().find(|b| Arc::strong_count(b) == 1)?;
+    let buf = Arc::get_mut(batch)?;
+    recovery::stage(tx, reader, buf).ok()?;
+    Some(batch)
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        for w in self.workers.drain(..) {
+            drop(w.send);
+            if let Runner::Thread(thread) = w.runner
+                && thread.join().is_err()
+            {
+                let _ = writeln!(io::stderr(), "outbound worker failed");
+            }
+        }
+    }
+}
+
+struct Peer {
+    last: Option<Instant>,
+    socket: TcpStream,
+    batch: u128,
+    offset: usize,
+    progress: Instant,
+}
+
+impl Peer {
+    // Combine queued batches without copying. A short write may stop anywhere,
+    // including inside the first or last frame of a wrapped ring.
+    fn write(&mut self, history: &VecDeque<Batch>, start: u128, budget: usize) -> io::Result<()> {
+        let index = (self.batch - start) as usize;
+        let mut slices = [IoSlice::new(&[]); MAX_SLICES];
+        let mut used = 0;
+        let mut left = budget;
+        for data in history.iter().skip(index).take(slices.len()) {
+            let offset = if used == 0 { self.offset } else { 0 };
+            let rest = data.get(offset..).ok_or(io::ErrorKind::InvalidData)?;
+            let n = left.min(rest.len());
+            slices[used] = IoSlice::new(&rest[..n]);
+            used += 1;
+            left -= n;
+            if left == 0 {
+                break;
+            }
+        }
+        let mut n = if used == 1 {
+            self.socket.write(&slices[0])?
+        } else {
+            self.socket.write_vectored(&slices[..used])?
+        };
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        for data in history.iter().skip(index) {
+            let available = data.len() - self.offset;
+            if n < available {
+                self.offset += n;
+                break;
+            }
+            n -= available;
+            self.offset = 0;
+            self.batch += 1;
+            if n == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn return_socket(
+    out: &mpsc::SyncSender<Subscriber>,
+    socket: TcpStream,
+    last: Option<Instant>,
+    progress: Instant,
+    data: &[u8],
+    offset: usize,
+) -> bool {
+    let mut client = Subscriber::new(socket, Position::Reset);
+    client.progress = progress;
+    client.recovery.last = last;
+    client.restart(data, offset).is_ok() && out.try_send(client).is_ok()
+}
+
+struct Output {
+    delivering: bool,
+    return_to: mpsc::SyncSender<Subscriber>,
+    peers: Vec<Peer>,
+    set: Vec<Interest>,
+    history: VecDeque<Batch>,
+    // At most u64::MAX published frames, each shorter than 2^34 bytes.
+    end: u128,
+    depth: usize,
+    budget: usize,
+}
+
+impl Output {
+    fn new(
+        capacity: usize,
+        depth: usize,
+        budget: usize,
+    ) -> io::Result<(Self, mpsc::Receiver<Subscriber>)> {
+        let mut peers = Vec::new();
+        let mut set = Vec::new();
+        let mut history = VecDeque::new();
+        peers.try_reserve_exact(capacity)?;
+        set.try_reserve_exact(capacity)?;
+        history.try_reserve_exact(depth)?;
+        let (return_to, returned) = mpsc::sync_channel(capacity);
+        Ok((
+            Self {
+                delivering: false,
+                return_to,
+                peers,
+                set,
+                history,
+                end: 0,
+                depth,
+                budget,
+            },
+            returned,
+        ))
+    }
+    // A worker must recover the suffix before releasing the batch that
+    // owns it. A returned socket holds at most one frame plus Reset.
+    fn recover(&mut self, all: bool) -> usize {
+        let start = self.end - self.history.len() as u128;
+        let mut closed = 0;
+        for peer in self.peers.extract_if(.., |p| all || p.batch == start) {
+            let data = self
+                .history
+                .get((peer.batch - start) as usize)
+                .map_or(&[][..], |b| b.as_slice());
+            if !return_socket(
+                &self.return_to,
+                peer.socket,
+                peer.last,
+                peer.progress,
+                data,
+                peer.offset,
+            ) {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    fn receive(&mut self, msg: Message, state: &State) {
+        match msg {
+            Message::Join(socket, last) => self.peers.push(Peer {
+                last,
+                socket,
+                batch: self.end,
+                offset: 0,
+                progress: Instant::now(),
+            }),
+            Message::Data(bytes) => {
+                self.delivering = true;
+                if self.history.len() == self.depth {
+                    let closed = self.recover(false);
+                    state.active.fetch_sub(closed, Ordering::AcqRel);
+                    self.history.pop_front();
+                }
+                self.history.push_back(bytes);
+                self.end += 1;
+            }
+        }
+    }
+
+    fn run(&mut self, recv: mpsc::Receiver<Message>, state: &State) {
+        let mut timeout = Duration::from_millis(100);
+        while let Some(next) = self.turn(&recv, state, timeout) {
+            timeout = next;
+        }
+    }
+
+    fn turn(
+        &mut self,
+        recv: &mpsc::Receiver<Message>,
+        state: &State,
+        timeout: Duration,
+    ) -> Option<Duration> {
+        if state.lost.load(Ordering::Acquire) {
+            // The writer cannot enqueue more until this flag clears.
+            let mut closed = self.recover(true);
+            self.history.clear();
+            self.delivering = false;
+            while let Ok(msg) = recv.try_recv() {
+                if let Message::Join(socket, last) = msg
+                    && !return_socket(&self.return_to, socket, last, Instant::now(), &[], 0)
+                {
+                    closed += 1;
+                }
+            }
+            state.active.fetch_sub(closed, Ordering::AcqRel);
+            state.busy.store(false, Ordering::Release);
+            state.lost.store(false, Ordering::Release);
+        }
+        match recv.recv_timeout(timeout) {
+            Ok(msg) => {
+                self.receive(msg, state);
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        for _ in 1..self.depth {
+            let Ok(msg) = recv.try_recv() else { break };
+
+            self.receive(msg, state);
+        }
+        let before = self.peers.len();
+        let delay = self.send_ready();
+        state
+            .active
+            .fetch_sub(before - self.peers.len(), Ordering::AcqRel);
+        // Do not rotate history past every socket under backpressure.
+        // One caught-up peer suffices, so a slow peer cannot hold up others.
+        if self.delivering
+            && (self.peers.is_empty() || self.peers.iter().any(|p| p.batch == self.end))
+        {
+            self.delivering = false;
+            state.busy.store(false, Ordering::Release);
+        }
+        Some(delay)
+    }
+
+    fn send_ready(&mut self) -> Duration {
+        let idle = Duration::from_millis(100);
+        let retry = Duration::from_millis(1);
+        let start = self.end - self.history.len() as u128;
+        self.peers.retain(|p| p.batch >= start);
+        self.set.clear();
+        let now = Instant::now();
+        for p in &mut self.peers {
+            let events = if p.batch == self.end {
+                p.progress = now;
+                READ
+            } else {
+                READ | WRITE
+            };
+            self.set.push(watch(&p.socket, events));
+        }
+        if self.set.is_empty() {
+            self.history.clear();
+            return idle;
+        }
+        if let Err(e) = linux::wait(&mut self.set, 0) {
+            if matches!(
+                e.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory
+            ) {
+                return retry;
+            }
+            // A permanent poll failure affects just this worker's sockets.
+            self.peers.clear();
+            self.history.clear();
+            return idle;
+        }
+        let mut ready = self.set.iter();
+        let mut min = self.end;
+        let mut progress = false;
+        self.peers.retain_mut(|p| {
+            let Some(event) = ready.next() else {
+                return false;
+            };
+            if event.ready & !WRITE != 0 {
+                return false;
+            }
+            if p.batch != self.end {
+                if now.duration_since(p.progress) >= Duration::from_secs(30) {
+                    return false;
+                }
+                if event.ready == WRITE {
+                    match p.write(&self.history, start, self.budget) {
+                        Ok(()) => {
+                            p.progress = now;
+                            progress = true;
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(_) => return false,
+                    }
+                }
+            }
+            min = min.min(p.batch);
+            true
+        });
+        self.history.drain(..(min - start) as usize);
+        if min == self.end {
+            idle
+        } else if progress {
+            Duration::ZERO
+        } else {
+            retry
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let receiver = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let (sender, _) = listener.accept().unwrap();
+        sender.set_nonblocking(true).unwrap();
+        (sender, receiver)
+    }
+
+    #[test]
+    fn short_writes_and_join_between_chunks() {
+        let (mut output, _) = Output::new(2, 4, 4).unwrap();
+        let state = State::default();
+        let (a, mut first) = pair();
+        let (b, mut second) = pair();
+        output.receive(Message::Join(a, None), &state);
+        output.receive(Message::Data(Arc::new(b"abc".to_vec())), &state);
+        output.receive(Message::Join(b, None), &state);
+        output.receive(Message::Data(Arc::new(b"defghi".to_vec())), &state);
+        output.receive(Message::Data(Arc::new(b"j".to_vec())), &state);
+        for _ in 0..3 {
+            output.send_ready();
+        }
+        let mut buf = [0; 10];
+        first.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"abcdefghij");
+        second.read_exact(&mut buf[..7]).unwrap();
+        assert_eq!(&buf[..7], b"defghij");
+        assert!(output.history.is_empty());
+    }
+
+    #[test]
+    fn history_overrun_returns_only_the_lagged_peer_with_its_frame_suffix() {
+        let (mut output, recv) = Output::new(2, 1, HEADER + 2).unwrap();
+        let state = State::default();
+        state.active.store(2, Ordering::Release);
+        let (slow, mut client) = pair();
+        let (fast, mut healthy) = pair();
+        let frame = Frame::Delete { seq: 1, key: b"k" }
+            .encode(&mut [0; HEADER])
+            .unwrap()
+            .concat();
+        let next = Frame::Delete { seq: 2, key: b"x" }
+            .encode(&mut [0; HEADER])
+            .unwrap()
+            .concat();
+        let skipped = Frame::Delete { seq: 3, key: b"q" }
+            .encode(&mut [0; HEADER])
+            .unwrap()
+            .concat();
+        output.receive(Message::Join(slow, None), &state);
+        output.receive(
+            Message::Data(Arc::new([&frame[..], &next, &skipped].concat())),
+            &state,
+        );
+        output.send_ready();
+        output.receive(Message::Join(fast, None), &state);
+        output.receive(Message::Data(Arc::new(frame.clone())), &state);
+        assert_eq!(output.peers.len(), 1);
+        let mut recovering = recv.try_recv().unwrap();
+        let mut slots = [Slot::default()];
+        let mut arena = [0; 2];
+        let mut ring = [0; HEADER];
+        let tx = Fanout::new(
+            Log::new(&mut slots, &mut arena, 0).unwrap(),
+            Ring::new(&mut ring).unwrap(),
+        );
+        while recovering.has_tail() {
+            recovering
+                .write_resumable(&tx, None, 5, &mut Vec::new())
+                .unwrap();
+        }
+        let mut reset = [0; HEADER];
+        Frame::Reset.encode(&mut reset).unwrap();
+        let expected = [&frame[..], &next, &reset].concat();
+        let mut bytes = vec![0; expected.len()];
+        client.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, expected);
+        output.send_ready();
+        healthy.read_exact(&mut bytes[..frame.len()]).unwrap();
+        assert_eq!(&bytes[..frame.len()], frame);
+    }
+
+    #[test]
+    fn default_worker_runs_inline_and_multiple_workers_get_threads() {
+        assert_eq!(Limits::default().workers, 1);
+        let single = Workers::start(&Limits::test_workers(1)).unwrap();
+        assert!(matches!(
+            single.workers.as_slice(),
+            [Worker {
+                runner: Runner::Inline(..),
+                ..
+            }]
+        ));
+        let multiple = Workers::start(&Limits::test_workers(2)).unwrap();
+        assert_eq!(multiple.workers.len(), 2);
+        assert!(
+            multiple
+                .workers
+                .iter()
+                .all(|w| matches!(w.runner, Runner::Thread(_)))
+        );
+    }
+
+    #[test]
+    fn workers_share_one_batch_even_across_a_ring_wrap() {
+        let mut slots = [Slot::default()];
+        let mut arena = [0; 2];
+        let mut ring = [0; HEADER + 5];
+        let mut tx = Fanout::new(
+            Log::new(&mut slots, &mut arena, 0).unwrap(),
+            Ring::new(&mut ring).unwrap(),
+        );
+        tx.put(b"k", b"a", 9).unwrap();
+        let mut join = tx.rolling();
+        while join.live().is_none() {
+            tx.stage(&mut join, &mut [0; HEADER + 2]).unwrap();
+        }
+        let mut workers = Workers::default();
+
+        workers.pool.push(Arc::new(Vec::with_capacity(HEADER + 2)));
+        let mut inboxes = Vec::new();
+        for _ in 0..2 {
+            let state = Arc::new(State::default());
+            state.active.store(1, Ordering::Release);
+            let (send, recv) = mpsc::sync_channel(1);
+            inboxes.push(recv);
+            workers.workers.push(Worker {
+                returned: mpsc::sync_channel(1).1,
+                cursor: join.live(),
+                state,
+                capacity: 1,
+                send,
+                runner: Runner::Thread(thread::spawn(|| {})),
+            });
+        }
+        tx.put(b"k", b"b", 9).unwrap();
+        workers.distribute(&tx);
+        let batches: Vec<_> = inboxes
+            .iter()
+            .map(|inbox| {
+                let Message::Data(batch) = inbox.try_recv().unwrap() else {
+                    panic!("expected data")
+                };
+                batch
+            })
+            .collect();
+        assert!(Arc::ptr_eq(&batches[0], &batches[1]));
+        assert!(
+            matches!(Frame::decode(&batches[0]).unwrap(),Some((Frame::Put(e),[])) if e.seq==2 && e.value==b"b")
+        );
+        drop(batches);
+        for w in &workers.workers {
+            w.state.busy.store(false, Ordering::Release);
+        }
+        tx.remove(b"k").unwrap();
+        workers.distribute(&tx);
+        for inbox in inboxes {
+            let Message::Data(batch) = inbox.try_recv().unwrap() else {
+                panic!("expected data")
+            };
+            assert_eq!(
+                Frame::decode(&batch).unwrap(),
+                Some((Frame::Delete { seq: 3, key: b"k" }, &[][..]))
+            );
+        }
+    }
+
+    #[test]
+    fn full_fifo_and_busy_worker_resume_in_order_without_another_publish() {
+        let mut slots = [Slot::default()];
+        let mut arena = [0; 2];
+        let mut ring = [0; 2 * (HEADER + 2)];
+        let mut tx = Fanout::new(
+            Log::new(&mut slots, &mut arena, 0).unwrap(),
+            Ring::new(&mut ring).unwrap(),
+        );
+        let mut join = tx.rolling();
+        tx.stage(&mut join, &mut [0; HEADER]).unwrap();
+        let mut workers = Workers::default();
+        for _ in 0..3 {
+            workers.pool.push(Arc::new(Vec::with_capacity(HEADER + 2)));
+        }
+        let mut inboxes = Vec::new();
+        for _ in 0..2 {
+            let state = Arc::new(State::default());
+            state.active.store(1, Ordering::Release);
+            let (send, recv) = mpsc::sync_channel(1);
+            inboxes.push(recv);
+            workers.workers.push(Worker {
+                returned: mpsc::sync_channel(1).1,
+                cursor: join.live(),
+                state,
+                capacity: 2,
+                send,
+                runner: Runner::Thread(thread::spawn(|| {})),
+            });
+        }
+        let (socket, _client) = pair();
+        workers.workers[0]
+            .send
+            .try_send(Message::Join(socket, None))
+            .unwrap();
+        let read = |index: usize, seq: u64| {
+            let Message::Data(batch) = inboxes[index].try_recv().unwrap() else {
+                panic!("expected data")
+            };
+            assert!(
+                matches!(Frame::decode(&batch).unwrap(),Some((Frame::Put(e),[])) if e.seq==seq)
+            );
+        };
+        tx.put(b"k", b"a", 9).unwrap();
+        assert!(workers.distribute(&tx));
+        assert!(matches!(inboxes[0].try_recv(), Ok(Message::Join(_, _))));
+        read(1, 1);
+        workers.workers[1]
+            .state
+            .busy
+            .store(false, Ordering::Release);
+        tx.put(b"k", b"b", 9).unwrap();
+        assert!(workers.distribute(&tx));
+        read(1, 2);
+        // The slow worker has only staged the first chunk. A late socket
+        // cannot join it before its second chunk is queued.
+        let mut late = tx.rolling();
+        while late.live().is_none() {
+            tx.stage(&mut late, &mut [0; HEADER + 2]).unwrap();
+        }
+        let (socket, _client) = pair();
+        let mut clients = vec![Subscriber::new(
+            socket,
+            Position::Live(late.live().unwrap()),
+        )];
+        workers.handoff(&mut clients, &tx);
+        assert!(clients.is_empty());
+        assert!(matches!(inboxes[1].try_recv(), Ok(Message::Join(_, _))));
+        read(0, 1);
+        assert!(workers.distribute(&tx));
+        assert!(inboxes[0].try_recv().is_err());
+        workers.workers[0]
+            .state
+            .busy
+            .store(false, Ordering::Release);
+        assert!(!workers.distribute(&tx));
+        read(0, 2);
+        assert!(!workers.distribute(&tx));
+        assert!(inboxes.iter().all(|rx| rx.try_recv().is_err()));
+        assert!(
+            workers
+                .workers
+                .iter()
+                .all(|w| !w.state.lost.load(Ordering::Acquire))
+        );
+    }
+
+    #[test]
+    fn ring_overrun_returns_the_same_socket_for_recovery() {
+        let state = Arc::new(State::default());
+        let (send, recv) = mpsc::sync_channel(2);
+        let (old, mut old_client) = pair();
+        state.active.store(1, Ordering::Release);
+        send.try_send(Message::Join(old, None)).unwrap();
+        state.busy.store(true, Ordering::Release);
+        // Suspend the worker until an actual overflow occurs.
+        let mut slots = [Slot::default(); 1];
+        let mut arena = [0; 2];
+        let mut ring = [0; HEADER + 2];
+        let mut tx = Fanout::new(
+            Log::new(&mut slots, &mut arena, 0).unwrap(),
+            Ring::new(&mut ring).unwrap(),
+        );
+        let mut join = tx.rolling();
+        tx.stage(&mut join, &mut [0; HEADER]).unwrap();
+        let mut workers = Workers {
+            pool: vec![Arc::new(Vec::with_capacity(HEADER + 2))],
+            workers: Vec::new(),
+            next: 0,
+        };
+        let shared = state.clone();
+        let (start, wait) = mpsc::channel();
+        let (mut output, returned) = Output::new(1, 2, HEADER + 2).unwrap();
+        let thread = thread::spawn(move || {
+            if wait.recv().is_ok() {
+                output.run(recv, &shared);
+            }
+        });
+        workers.workers.push(Worker {
+            returned,
+            cursor: join.live(),
+            state: state.clone(),
+            capacity: 1,
+            send,
+            runner: Runner::Thread(thread),
+        });
+        tx.put(b"k", b"a", 9).unwrap();
+        workers.distribute(&tx);
+        assert!(!state.lost.load(Ordering::Acquire));
+        // The outstanding batch fills the ring exactly.
+        assert!(workers.distribute(&tx));
+        assert!(!state.lost.load(Ordering::Acquire));
+        tx.put(b"k", b"d", 9).unwrap();
+        workers.distribute(&tx);
+        assert!(state.lost.load(Ordering::Acquire));
+        start.send(()).unwrap();
+
+        let start = Instant::now();
+        while state.lost.load(Ordering::Acquire) {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::yield_now();
+        }
+        let mut clients = Vec::new();
+        workers.reclaim(&mut clients);
+        assert_eq!(clients.len(), 1);
+        assert_eq!(workers.active(), 0);
+        let mut scratch = Vec::with_capacity(HEADER + 2);
+        clients[0]
+            .write_resumable(&tx, None, HEADER, &mut scratch)
+            .unwrap();
+        let mut reset = [0; HEADER];
+        old_client.read_exact(&mut reset).unwrap();
+        assert_eq!(Frame::decode(&reset), Ok(Some((Frame::Reset, &[][..]))));
+        let mut snapshot = None;
+        recovery::rejoin(&mut clients, &mut snapshot, &tx);
+        snapshot.as_mut().unwrap().step(&tx).unwrap();
+        clients[0]
+            .write_resumable(&tx, snapshot.as_ref(), 128, &mut scratch)
+            .unwrap();
+        let mut image = [0; 2 * HEADER + 2];
+        old_client.read_exact(&mut image).unwrap();
+        let (put, rest) = Frame::decode(&image).unwrap().unwrap();
+        assert!(matches!(put,Frame::Put(e) if e.seq==2 && e.value==b"d"));
+        assert_eq!(
+            Frame::decode(rest),
+            Ok(Some((Frame::Ready { head: 2 }, &[][..])))
+        );
+        workers.handoff(&mut clients, &tx);
+        assert!(clients.is_empty());
+        // A no-op and a rejected write generate no bytes.
+        tx.remove(b"x").unwrap();
+        assert!(tx.put(b"x", b"b", 9).is_err());
+        workers.distribute(&tx);
+        assert!(!state.lost.load(Ordering::Acquire));
+        tx.put(b"k", b"b", 9).unwrap();
+        workers.distribute(&tx);
+        let mut buf = [0; HEADER + 2];
+        old_client.read_exact(&mut buf).unwrap();
+        assert!(
+            matches!(Frame::decode(&buf).unwrap(), Some((Frame::Put(e), [])) if e.seq==3 && e.value==b"b")
+        );
+        // Disconnecting the client must release the admission slot.
+        old_client.shutdown(std::net::Shutdown::Both).unwrap();
+        assert_eq!(old_client.read(&mut [0]).unwrap(), 0);
+        let start = Instant::now();
+        while workers.active() != 0 {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::yield_now();
+        }
+    }
+}

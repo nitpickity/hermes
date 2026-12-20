@@ -87,9 +87,10 @@ only A = 4, followed by `Ready(4)`.
 - **Partial writes.** `pending()` returns one contiguous slice. It can span
   several frames or end inside one. Call `written()` with the number of bytes
   accepted before the next mutation. On backpressure leave the reader alone.
-- **Recovery.** On `Lagged`, close the partial stream and start a fresh
-  snapshot on a new stream. Rebuild an empty replica. Repeated overruns
-  can prevent a reader from catching up.
+- **Recovery.** On `Lagged`, the host can send `Frame::Reset` after finishing
+  any partial live frame from retained bytes. Follow it with a fresh snapshot.
+  If the host cannot finish the frame or the reader is still joining, close
+  the stream and start a new one. Fanout itself never inserts Reset into the ring.
 
 ## From snapshot to live changes
 
@@ -116,6 +117,9 @@ Put(A, 1) → Ready(1)    →    Put(A, 2) → Put(A, 3) → Put(A, 4)
   puts and deletes in increasing sequence order. Gaps are allowed until
   `Ready(head)`. Then expose the map and require consecutive updates
   starting at `head + 1`. On an ordering or apply error, discard and restart.
+- **Reset.** Keep the same cursor across Reset. Rebuild in an empty private
+  map while continuing to expire the visible map. Swap maps at the next
+  validated Ready. Its head cannot precede the last accepted live sequence.
 - **Visibility.** `Ready` marks the snapshot head. A cached snapshot can
   still have recent changes waiting in the ring.
 

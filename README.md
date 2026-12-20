@@ -42,6 +42,13 @@ cargo run -p hermes-demo
 Both subscribers receive the latest value of `a`, then a live put and a
 delete. The demo checks the frames and exits.
 
+On Linux, start the [single-writer TCP broker](hermes-demo/BROKER.md)
+on loopback ports 7700 and 7701.
+
+```sh
+cargo run --release --bin hermes-broker
+```
+
 ## Workspace
 
 | Crate | Role |

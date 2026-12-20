@@ -1,4 +1,7 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+#[cfg(target_os = "linux")]
+pub mod broker;
 
 use hermes_core::{Fanout, FanoutError, Frame, HEADER, Log, Reader, Ring, Rolling, Slot};
 use std::io::{self, Read, Write};
@@ -37,36 +40,48 @@ struct Publisher {
 }
 
 impl Publisher {
-    fn new(socket: TcpStream) -> io::Result<Self> {
+    fn new(socket: TcpStream, receive: usize) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
         socket.set_nodelay(true)?;
         // Drain all replies before reading again. Each command needs at least a header.
         let mut ack = Vec::new();
-        ack.try_reserve_exact(BATCH / HEADER)?;
+        ack.try_reserve_exact(receive / HEADER)?;
         Ok(Self {
             socket,
-            buf: buffer(BATCH)?,
+            buf: buffer(receive)?,
             used: 0,
             ack,
             last: Instant::now(),
         })
     }
 
-    fn step(&mut self, tx: &mut Fanout<'_>) -> io::Result<usize> {
+    fn flush_ack(&mut self) -> io::Result<()> {
+        let n = self.socket.write(&self.ack)?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.ack.drain(..n);
+        self.last = Instant::now();
+        Ok(())
+    }
+
+    fn step(
+        &mut self,
+        tx: &mut Fanout<'_>,
+        frame_limit: usize,
+        budget: usize,
+    ) -> io::Result<usize> {
         if self.last.elapsed() > Duration::from_secs(60) {
             return Err(io::ErrorKind::TimedOut.into());
         }
         if !self.ack.is_empty() {
-            let n = self.socket.write(&self.ack)?;
-            if n == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            self.ack.drain(..n);
+            self.flush_ack()?;
             if !self.ack.is_empty() {
                 return Ok(0);
             }
         }
-        let n = self.socket.read(&mut self.buf[self.used..])?;
+        let end = self.used.saturating_add(budget).min(self.buf.len());
+        let n = self.socket.read(&mut self.buf[self.used..end])?;
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -76,7 +91,7 @@ impl Publisher {
         while let Some((frame, rest)) =
             Frame::decode(input).map_err(|_| io::ErrorKind::InvalidData)?
         {
-            if input.len() - rest.len() > MAX_FRAME {
+            if input.len() - rest.len() > frame_limit {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let result = match frame {
@@ -88,7 +103,7 @@ impl Publisher {
             input = rest;
         }
         let left = input.len();
-        if left >= MAX_FRAME {
+        if left >= frame_limit {
             return Err(io::ErrorKind::InvalidData.into());
         }
         self.buf.copy_within(self.used - left..self.used, 0);
@@ -107,10 +122,25 @@ struct Snapshot {
     created: Instant,
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_RESERVATION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 impl Snapshot {
     fn new(tx: &Fanout<'_>) -> io::Result<Self> {
         let limit = tx.snapshot_bound().ok_or(io::ErrorKind::OutOfMemory)?;
         let mut bytes = Vec::new();
+        #[cfg(test)]
+        FAIL_RESERVATION.with(|remaining| -> io::Result<()> {
+            if let Some(n) = remaining.get() {
+                remaining.set(n.checked_sub(1));
+                if n == 0 {
+                    bytes.try_reserve_exact(usize::MAX)?;
+                }
+            }
+            Ok(())
+        })?;
         bytes.try_reserve_exact(limit)?;
         Ok(Self {
             join: tx.rolling(),
@@ -154,19 +184,39 @@ impl Snapshot {
 }
 
 enum Position {
+    #[cfg(target_os = "linux")]
+    Reset,
     Snapshot(usize),
     Live(Reader),
 }
 
 struct Subscriber {
+    #[cfg(target_os = "linux")]
+    recovery: broker::Recovery,
     socket: TcpStream,
     progress: Instant,
     position: Position,
 }
 
 impl Subscriber {
-    fn step(&mut self, tx: &Fanout<'_>, snapshot: Option<&Snapshot>) -> io::Result<()> {
+    fn new(socket: TcpStream, position: Position) -> Self {
+        Self {
+            socket,
+            position,
+            progress: Instant::now(),
+            #[cfg(target_os = "linux")]
+            recovery: broker::Recovery::default(),
+        }
+    }
+    fn step(
+        &mut self,
+        tx: &Fanout<'_>,
+        snapshot: Option<&Snapshot>,
+        budget: usize,
+    ) -> io::Result<()> {
         let (data, limit, handoff) = match &self.position {
+            #[cfg(target_os = "linux")]
+            Position::Reset => return Err(io::ErrorKind::InvalidData.into()),
             Position::Snapshot(offset) => {
                 let image = snapshot.ok_or(io::ErrorKind::InvalidData)?;
                 let pending = image
@@ -185,7 +235,10 @@ impl Subscriber {
             self.progress = Instant::now();
             return Ok(());
         }
-        let n = match self.socket.write(&data[..limit.min(data.len())]) {
+        let n = match self
+            .socket
+            .write(&data[..limit.min(budget).min(data.len())])
+        {
             Err(e)
                 if e.kind() == io::ErrorKind::WouldBlock
                     && self.progress.elapsed() > Duration::from_secs(30) =>
@@ -199,6 +252,8 @@ impl Subscriber {
             return Err(io::ErrorKind::WriteZero.into());
         }
         match &mut self.position {
+            #[cfg(target_os = "linux")]
+            Position::Reset => return Err(io::ErrorKind::InvalidData.into()),
             Position::Snapshot(offset) => {
                 *offset += n;
                 if n == data.len()
@@ -216,7 +271,7 @@ impl Subscriber {
 }
 
 fn discard_snapshot(clients: &mut Vec<Subscriber>, snapshot: &mut Option<Snapshot>) {
-    clients.retain(|c| matches!(c.position, Position::Live(_)));
+    clients.retain(|c| !matches!(c.position, Position::Snapshot(_)));
     *snapshot = None;
 }
 
@@ -290,14 +345,14 @@ fn serve_with_acceptor(
                     break;
                 };
                 if writers.len() < MAX_PUBLISHERS
-                    && let Ok(writer) = Publisher::new(socket)
+                    && let Ok(writer) = Publisher::new(socket, BATCH)
                 {
                     writers.push(writer);
                 }
             }
             let mut received = false;
             writers.retain_mut(|w| {
-                let result = w.step(&mut tx);
+                let result = w.step(&mut tx, MAX_FRAME, BATCH);
                 received |= matches!(result, Ok(1..));
                 keep(result)
             });
@@ -344,11 +399,7 @@ fn serve_with_acceptor(
                     let Ok(image) = Snapshot::new(&tx) else { break };
                     snapshot = Some(image);
                 }
-                clients.push(Subscriber {
-                    socket,
-                    progress: Instant::now(),
-                    position: Position::Snapshot(0),
-                });
+                clients.push(Subscriber::new(socket, Position::Snapshot(0)));
             }
             if let Some(image) = &mut snapshot
                 && image.join.live().is_none()
@@ -356,7 +407,7 @@ fn serve_with_acceptor(
             {
                 discard_snapshot(&mut clients, &mut snapshot);
             }
-            clients.retain_mut(|c| keep(c.step(&tx, snapshot.as_ref())));
+            clients.retain_mut(|c| keep(c.step(&tx, snapshot.as_ref(), BATCH)));
             let building = snapshot.as_ref().is_some_and(|s| s.join.live().is_none());
             if !received && !building {
                 std::thread::sleep(Duration::from_millis(1));

@@ -136,6 +136,7 @@ impl Session {
         while let Some((frame, rest)) = Frame::decode(input).unwrap() {
             self.cursor.accept(frame).unwrap();
             match frame {
+                Frame::Reset => panic!("the core fanout never initiates transport recovery"),
                 Frame::Ready { head } => {
                     stats.last_ready = Some(head);
                     match self.mode {

@@ -25,6 +25,9 @@ tag:u8  sequence:u64  expires_at:u64  key_len:u32  value_len:u32  key  value
 | 1 | Put | Absolute expiry in Unix seconds. An empty value is valid. |
 | 2 | Delete | Expiry and value length are zero. |
 | 3 | Ready | Sequence is the snapshot head. Expiry and both lengths are zero. |
+| 4 | Reset | Subscriber only. All 24 bytes after the tag are zero. |
+
+The Linux broker uses [in-stream recovery](BROKER.md#recovering-without-reconnecting). The reference demo closes lagged connections.
 
 ## Publish
 
@@ -55,13 +58,16 @@ the outcome unknown. Idle publisher connections time out after 60 seconds.
 3. At `Ready(head)`, expose the map. A cached snapshot may have newer
    changes waiting in the ring. Expect consecutive updates from `head + 1`.
 4. Advance local time even when idle. Expiry sends no frame.
-5. On disconnect, invalid order or a failed update, discard the replica
+5. On Reset during live delivery, repeat steps 2 and 3. Keep expiring the
+   old map until the replacement is ready. Replace the entire map at Ready,
+   whose head must be at least the last live sequence before Reset.
+6. On disconnect, invalid order or a failed update, discard the replica
    and reconnect with a fresh map.
 
 The writer builds one [shared snapshot](../hermes-core/FANOUT.md#sharing-a-snapshot).
 Each socket drains it independently. The cache can be reused for 30 seconds
 and stays available longer while readers drain it, provided its continuation
-is still in the ring. A reader that loses its position must reconnect.
+is still in the ring. In the demo, a reader that loses its position must reconnect.
 
 ## Server resources
 

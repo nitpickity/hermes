@@ -10,10 +10,7 @@ Keep `no_std`, caller-owned buffers, no allocation, no unsafe code and no extern
 - [x] Review the public API. Keep join phases private. Release a reader only after staging `Ready`.
 - [x] Test convergence, lag recovery and clock skew with [deterministic simulations](hermes-core/tests/simulation.rs).
 - [x] Provide a [TCP demo](hermes-demo/README.md) with shared snapshots.
-
-## Next
-
-- [ ] Force snapshot allocation failure in the demo with a live reader and an active publisher. Reject the new join. Verify acknowledged data, continued delivery and a successful retry.
+- [x] Force snapshot allocation failure in the demo and broker with a live reader and an active publisher. Reject the new join. Verify acknowledged data, continued delivery and a successful retry.
 
 ## Optional persistence
 
@@ -56,11 +53,14 @@ Keep compression outside `hermes-core`. Use raw transport as the baseline.
 
 Start with one shard and one writer. Keep `hermes-demo` as a reference implementation.
 
-- [ ] Set frame, ring, arena and slot limits at startup. Reject inconsistent limits and overflow before accepting writes.
-- [ ] Separate connection limits, receive buffer size and per-turn work budgets.
-- [ ] Use non-blocking I/O. Bound pending work and isolate stalled or failed connections.
-- [ ] Measure publication rate, acknowledgement latency, reader lag and snapshot retries.
-- [ ] Test graceful shutdown with outstanding acknowledgements.
+- [x] Set frame, ring, arena and slot limits at startup. Reject inconsistent limits and overflow before accepting writes.
+- [x] Separate connection limits, receive buffer size and per-turn work budgets.
+- [x] Use non-blocking I/O. Bound pending work and isolate stalled or failed connections.
+- [x] Run the same outbound worker inline or on dedicated threads. Share immutable batches.
+- [x] Recover lagged live readers with `Reset`, a fresh snapshot and `Ready` on the same connection.
+- [x] Measure publication rate, acknowledgement latency and fanout on [loopback](hermes-demo/benchmarks/README.md).
+- [ ] Measure reader lag and snapshot retries under sustained load.
+- [x] Test graceful shutdown with outstanding acknowledgements.
 
 ## Before core publication
 
@@ -69,6 +69,6 @@ Start with one shard and one writer. Keep `hermes-demo` as a reference implement
 
 ## Deferred scaling
 
-- [ ] Measure single-writer saturation before adding workers.
+- [x] Measure single-writer saturation before adding workers.
 - [ ] Evaluate fixed logical partitions and client-side slot routing. Define per-partition ordering and reader progress.
 - [ ] Test moving whole partitions between workers. Preserve the log, ring, readers and pending I/O across handoff.

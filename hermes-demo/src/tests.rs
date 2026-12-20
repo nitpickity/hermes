@@ -138,9 +138,12 @@ fn invalid_publishers_leave_acknowledged_data_intact() {
         delete.encode(&mut header).unwrap();
         let mut ready = [0; HEADER];
         Frame::Ready { head: 0 }.encode(&mut ready).unwrap();
+        let mut reset = [0; HEADER];
+        Frame::Reset.encode(&mut reset).unwrap();
         for (bad, truncated) in [
             (&[0; HEADER][..], false),
             (&ready[..], false),
+            (&reset[..], false),
             (&header[..HEADER - 1], true),
             (&header[..], true),
         ] {
@@ -190,20 +193,13 @@ fn shared_snapshot_exact_fit_includes_a_full_ring_before_ready() {
     let join = || {
         let client = connect(listener.local_addr().unwrap());
         let (socket, _) = listener.accept().unwrap();
-        (
-            Subscriber {
-                socket,
-                progress: Instant::now(),
-                position: Position::Snapshot(0),
-            },
-            client,
-        )
+        (Subscriber::new(socket, Position::Snapshot(0)), client)
     };
     let (mut early, mut first) = join();
     image.step(&tx).unwrap();
     assert!(image.join.live().is_none());
     assert_eq!(image.used, SCAN_STEPS * (HEADER + 4));
-    early.step(&tx, Some(&image)).unwrap();
+    early.step(&tx, Some(&image), BATCH).unwrap();
     assert!(matches!(early.position, Position::Snapshot(n) if n == image.used));
 
     let (mut late, mut second) = join();
@@ -213,9 +209,9 @@ fn shared_snapshot_exact_fit_includes_a_full_ring_before_ready() {
     assert!(image.join.live().is_some());
     tx.remove(&1u32.to_be_bytes()).unwrap();
     for (peer, client) in [(&mut early, &mut first), (&mut late, &mut second)] {
-        peer.step(&tx, Some(&image)).unwrap();
+        peer.step(&tx, Some(&image), BATCH).unwrap();
         assert!(matches!(peer.position, Position::Live(_)));
-        peer.step(&tx, None).unwrap();
+        peer.step(&tx, None, BATCH).unwrap();
         let mut wire = vec![0; image.used + HEADER + 4];
         client.read_exact(&mut wire).unwrap();
         let mut input = wire.as_slice();
@@ -266,4 +262,69 @@ fn oversized_preloaded_entry_retries_without_skipping() {
         Frame::decode(ready),
         Ok(Some((Frame::Ready { head: 1 }, &[][..])))
     );
+}
+
+#[test]
+fn failed_snapshot_reservation_only_rejects_the_new_join() {
+    for mode in 0..=2 {
+        let publishers = TcpListener::bind("127.0.0.1:0").unwrap();
+        let subscribers = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut writer = connect(publishers.local_addr().unwrap());
+        let addr = subscribers.local_addr().unwrap();
+        let mut live = connect(addr);
+        let mut slots = [Slot::default(); 3];
+        let mut arena = [0; 6];
+        let mut ring = [0; HEADER + 2];
+        let log = Log::new(&mut slots, &mut arena, now()).unwrap();
+        let tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
+        std::thread::scope(|scope| {
+            let (stop, rx) = mpsc::channel::<()>();
+            let server = scope.spawn(move || {
+                FAIL_RESERVATION.set(Some(1));
+                let running = || matches!(rx.try_recv(), Err(TryRecvError::Empty));
+                #[cfg(target_os = "linux")]
+                if mode > 0 {
+                    return broker::serve_ready(
+                        publishers,
+                        subscribers,
+                        tx,
+                        &broker::Limits::test_workers(mode),
+                        running,
+                    );
+                }
+                let _ = mode;
+                serve(publishers, subscribers, tx, running)
+            });
+            read_frame(&mut live, Frame::Ready { head: 0 });
+            let put = |seq, key| {
+                Frame::Put(Entry {
+                    seq,
+                    key,
+                    value: b"v",
+                    expires_at: u64::MAX,
+                })
+            };
+            let mut publish = |seq, key| {
+                for part in put(0, key).encode(&mut [0; HEADER]).unwrap() {
+                    writer.write_all(part).unwrap();
+                }
+                let mut ack = [1];
+                writer.read_exact(&mut ack).unwrap();
+                assert_eq!(ack, [0]);
+                read_frame(&mut live, put(seq, key));
+            };
+            publish(1, b"a");
+            publish(2, b"b"); // Rotate out the cached snapshot's continuation.
+            let mut rejected = connect(addr);
+            assert_eq!(rejected.read(&mut [0]).unwrap(), 0);
+            publish(3, b"c");
+            let mut fresh = connect(addr);
+            for (seq, key) in [(1, b"a"), (2, b"b"), (3, b"c")] {
+                read_frame(&mut fresh, put(seq, key));
+            }
+            read_frame(&mut fresh, Frame::Ready { head: 3 });
+            drop(stop);
+            server.join().unwrap().unwrap();
+        });
+    }
 }

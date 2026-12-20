@@ -26,6 +26,7 @@ fn apply(session: &mut Session, log: &mut Log<'_>) -> Result<(), (u64, Error)> {
         let (frame, rest) = Frame::decode(input).unwrap().unwrap();
         session.cursor.accept(frame).unwrap();
         match frame {
+            Frame::Reset => panic!("the core fanout never initiates transport recovery"),
             Frame::Put(e) => {
                 log.put(e.key, e.value, e.expires_at)
                     .map_err(|err| (e.seq, err))?;
