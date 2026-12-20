@@ -1,0 +1,76 @@
+# Hermes TCP demo
+
+Run the self-contained example or start a single-topic server.
+
+```sh
+cargo run -p hermes-demo
+cargo run --release -p hermes-demo -- serve 127.0.0.1:7700 127.0.0.1:7701
+```
+
+The two addresses are optional. The defaults above accept publishers on
+port 7700 and subscribers on port 7701. Use a trusted network. Traffic is
+plaintext and the demo has no authentication or persistence.
+
+## Wire format
+
+Each frame starts with a 25-byte header, followed by the key and value.
+All integers are unsigned and big-endian. Lengths count bytes.
+
+```text
+tag:u8  sequence:u64  expires_at:u64  key_len:u32  value_len:u32  key  value
+```
+
+| Tag | Meaning | Fields |
+|---|---|---|
+| 1 | Put | Absolute expiry in Unix seconds. An empty value is valid. |
+| 2 | Delete | Expiry and value length are zero. |
+| 3 | Ready | Sequence is the snapshot head. Expiry and both lengths are zero. |
+
+## Publish
+
+Send puts and deletes with sequence zero. The maximum frame size is
+65,536 bytes including the header. Each command returns one byte in order.
+`0` means accepted in RAM and `1` means rejected. Deleting a missing key
+succeeds without publishing a change.
+
+```python
+import socket, struct, time
+
+with socket.create_connection(("127.0.0.1", 7700)) as publisher:
+    key, value = b"a", b"new"
+    deadline = int(time.time()) + 60
+    header = struct.pack("!BQQII", 1, 0, deadline, len(key), len(value))
+    publisher.sendall(header + key + value)
+    assert publisher.recv(1) == b"\x00"
+```
+
+Malformed input closes the connection. A missing acknowledgement leaves
+the outcome unknown. Idle publisher connections time out after 60 seconds.
+
+## Subscribe
+
+1. Connect and keep both halves of the socket open. Send no data.
+2. Apply puts and deletes to an empty private map. Sequences increase
+   strictly and may have gaps. An expired put removes the previous value.
+3. At `Ready(head)`, expose the map. A cached snapshot may have newer
+   changes waiting in the ring. Expect consecutive updates from `head + 1`.
+4. Advance local time even when idle. Expiry sends no frame.
+5. On disconnect, invalid order or a failed update, discard the replica
+   and reconnect with a fresh map.
+
+The writer builds one [shared snapshot](../hermes-core/FANOUT.md#sharing-a-snapshot).
+Each socket drains it independently. The cache can be reused for 30 seconds
+and stays available longer while readers drain it, provided its continuation
+is still in the ring. A reader that loses its position must reconnect.
+
+## Server resources
+
+The `serve` command allocates a 1.2 GB payload arena, 400,000 slots and a
+64 MiB ring. Budget additional memory for the snapshot, publisher buffers
+and sockets. The snapshot reservation covers live payload bytes, one header
+per live key, one full ring of replay and the final `Ready` header.
+
+The [demo](src/lib.rs) admits up to 32 publishers and 512 subscribers.
+Each publisher gets a 1 MiB receive buffer. The writer budgets 256 scan
+steps and 256 KiB of staging per turn. The library derives its capacities
+from caller-owned buffers.

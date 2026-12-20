@@ -1,5 +1,5 @@
+use hermes_core::{Cursor, Entry, Fanout, Frame, HEADER, Log, Ring, Slot};
 use hermes_demo::{MAX_FRAME, now, serve};
-use hermes_transfer::{Cursor, Entry, Fanout, Frame, HEADER, Log, Slot};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{
@@ -117,7 +117,7 @@ fn main() {
     let running = AtomicBool::new(true);
     let epoch = Instant::now();
     thread::scope(|scope| {
-        let tx = Fanout::new(log, &mut ring).unwrap();
+        let tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
         let server = scope
             .spawn(|| serve(incoming, outgoing, tx, || running.load(Ordering::Relaxed)).unwrap());
         let _shutdown = Shutdown(&running);

@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
-use hermes_transfer::{Fanout, Frame, HEADER, Log, Reader, Slot};
+use hermes_core::{Fanout, FanoutError, Frame, HEADER, Log, Reader, Ring, Rolling, Slot};
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_FRAME: usize = 64 * 1024;
@@ -11,6 +12,14 @@ const MAX_SUBSCRIBERS: usize = 512;
 // A batch can span many frames. Match the per-socket write budget.
 const BATCH: usize = 1024 * 1024;
 const SNAPSHOT_CHUNK: usize = 256 * 1024;
+const SCAN_STEPS: usize = 256;
+
+fn buffer<T: Default + Clone>(len: usize) -> io::Result<Vec<T>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)?;
+    buf.resize(len, T::default());
+    Ok(buf)
+}
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -28,6 +37,21 @@ struct Publisher {
 }
 
 impl Publisher {
+    fn new(socket: TcpStream) -> io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        socket.set_nodelay(true)?;
+        // Drain all replies before reading again. Each command needs at least a header.
+        let mut ack = Vec::new();
+        ack.try_reserve_exact(BATCH / HEADER)?;
+        Ok(Self {
+            socket,
+            buf: buffer(BATCH)?,
+            used: 0,
+            ack,
+            last: Instant::now(),
+        })
+    }
+
     fn step(&mut self, tx: &mut Fanout<'_>) -> io::Result<usize> {
         if self.last.elapsed() > Duration::from_secs(60) {
             return Err(io::ErrorKind::TimedOut.into());
@@ -73,23 +97,89 @@ impl Publisher {
     }
 }
 
+/// One growing prefix shared by all joining sockets. Only initialized,
+/// staged bytes below `used` may be sent.
+struct Snapshot {
+    join: Rolling,
+    bytes: Vec<u8>,
+    limit: usize,
+    used: usize,
+    created: Instant,
+}
+
+impl Snapshot {
+    fn new(tx: &Fanout<'_>) -> io::Result<Self> {
+        let limit = tx.snapshot_bound().ok_or(io::ErrorKind::OutOfMemory)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(limit)?;
+        Ok(Self {
+            join: tx.rolling(),
+            bytes,
+            limit,
+            used: 0,
+            created: Instant::now(),
+        })
+    }
+
+    fn step(&mut self, tx: &Fanout<'_>) -> Result<(), FanoutError> {
+        let start = self.used;
+        let end = start.saturating_add(SNAPSHOT_CHUNK).min(self.limit);
+        if self.bytes.len() < end {
+            self.bytes.resize(end, 0);
+        }
+        for _ in 0..SCAN_STEPS {
+            match tx.stage(&mut self.join, &mut self.bytes[self.used..]) {
+                Ok(n) => self.used += n,
+                // The next whole entry needs a fresh chunk. The scan hasn't advanced.
+                Err(FanoutError::FrameTooLarge) if self.used > start => break,
+                // Preloaded entries can exceed the TCP frame limit. Grow by one
+                // chunk and retry the same entry on the next turn.
+                Err(FanoutError::FrameTooLarge) if self.bytes.len() < self.limit => {
+                    let end = self
+                        .bytes
+                        .len()
+                        .saturating_add(SNAPSHOT_CHUNK)
+                        .min(self.limit);
+                    self.bytes.resize(end, 0);
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+            if self.join.live().is_some() || self.used == self.bytes.len() {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+enum Position {
+    Snapshot(usize),
+    Live(Reader),
+}
+
 struct Subscriber {
     socket: TcpStream,
-    remaining: usize,
     progress: Instant,
-    reader: Reader,
+    position: Position,
 }
 
 impl Subscriber {
-    fn step(&mut self, tx: &Fanout<'_>, image: &[u8]) -> io::Result<()> {
-        let live = tx
-            .pending(&self.reader)
-            .map_err(|_| io::ErrorKind::InvalidData)?;
-        let snapshot = &image[image.len() - self.remaining..];
-        let (data, limit) = if snapshot.is_empty() {
-            (live, BATCH)
-        } else {
-            (snapshot, SNAPSHOT_CHUNK)
+    fn step(&mut self, tx: &Fanout<'_>, snapshot: Option<&Snapshot>) -> io::Result<()> {
+        let (data, limit, handoff) = match &self.position {
+            Position::Snapshot(offset) => {
+                let image = snapshot.ok_or(io::ErrorKind::InvalidData)?;
+                let pending = image
+                    .bytes
+                    .get(*offset..image.used)
+                    .ok_or(io::ErrorKind::InvalidData)?;
+                (pending, SNAPSHOT_CHUNK, image.join.live())
+            }
+            Position::Live(reader) => (
+                tx.pending(reader).map_err(|_| io::ErrorKind::InvalidData)?,
+                BATCH,
+                None,
+            ),
         };
         if data.is_empty() {
             self.progress = Instant::now();
@@ -108,13 +198,26 @@ impl Subscriber {
         if n == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }
-        if snapshot.is_empty() {
-            tx.written(&mut self.reader, n).unwrap();
-        } else {
-            self.remaining -= n;
+        match &mut self.position {
+            Position::Snapshot(offset) => {
+                *offset += n;
+                if n == data.len()
+                    && let Some(reader) = handoff
+                {
+                    self.position = Position::Live(reader);
+                }
+            }
+            Position::Live(reader) => tx
+                .written(reader, n)
+                .map_err(|_| io::ErrorKind::InvalidData)?,
         }
         Ok(())
     }
+}
+
+fn discard_snapshot(clients: &mut Vec<Subscriber>, snapshot: &mut Option<Snapshot>) {
+    clients.retain(|c| matches!(c.position, Position::Live(_)));
+    *snapshot = None;
 }
 
 fn keep<T>(result: io::Result<T>) -> bool {
@@ -131,63 +234,65 @@ fn keep<T>(result: io::Result<T>) -> bool {
 pub fn serve(
     pub_in: TcpListener,
     sub_in: TcpListener,
+    tx: Fanout<'_>,
+    running: impl Fn() -> bool,
+) -> io::Result<()> {
+    serve_with_acceptor(pub_in, &sub_in, tx, running, TcpListener::accept)
+}
+
+fn serve_with_acceptor(
+    pub_in: TcpListener,
+    sub_in: &TcpListener,
     mut tx: Fanout<'_>,
     running: impl Fn() -> bool,
+    mut accept: impl FnMut(&TcpListener) -> io::Result<(TcpStream, SocketAddr)> + Send,
 ) -> io::Result<()> {
     pub_in.set_nonblocking(true)?;
     sub_in.set_nonblocking(true)?;
+    let mut writers: Vec<Publisher> = Vec::new();
+    let mut clients: Vec<Subscriber> = Vec::new();
+    writers.try_reserve_exact(MAX_PUBLISHERS)?;
+    clients.try_reserve_exact(MAX_SUBSCRIBERS)?;
     // Keep accepting during snapshot construction. The kernel's listen queue
     // can be smaller than a single wave of reconnecting subscribers.
-    let (accepted, pending) = std::sync::mpsc::sync_channel(MAX_SUBSCRIBERS);
+    let (accepted, pending) = mpsc::sync_channel(MAX_SUBSCRIBERS);
     std::thread::scope(|scope| {
-        let (stop, shutdown) = std::sync::mpsc::channel::<()>();
-        let acceptor = scope.spawn(move || -> io::Result<()> {
-            while matches!(
-                shutdown.try_recv(),
-                Err(std::sync::mpsc::TryRecvError::Empty)
-            ) {
-                match sub_in.accept() {
-                    Ok((socket, _)) => {
-                        let _ = accepted.try_send(socket);
+        let (stop, shutdown) = mpsc::channel::<()>();
+        let acceptor =
+            std::thread::Builder::new().spawn_scoped(scope, move || -> io::Result<()> {
+                while matches!(shutdown.try_recv(), Err(TryRecvError::Empty)) {
+                    match accept(sub_in) {
+                        Ok((socket, _)) => {
+                            let _ = accepted.try_send(socket);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1))
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(1))
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(e) => return Err(e),
                 }
-            }
-            Ok(())
-        });
-        let mut writers: Vec<Publisher> = Vec::new();
-        let mut clients: Vec<Subscriber> = Vec::new();
-        let mut image = Vec::new();
-        let mut cached = None;
+                Ok(())
+            });
+        let mut snapshot: Option<Snapshot> = None;
         let mut last_probe = Instant::now();
-        while running() && !acceptor.is_finished() {
+        while running() {
             tx.advance(now()).ok(); // Ignore backwards wall-clock adjustments.
             for _ in 0..16 {
                 let Ok((socket, _)) = pub_in.accept() else {
                     break;
                 };
                 if writers.len() < MAX_PUBLISHERS
-                    && socket.set_nonblocking(true).is_ok()
-                    && socket.set_nodelay(true).is_ok()
+                    && let Ok(writer) = Publisher::new(socket)
                 {
-                    writers.push(Publisher {
-                        socket,
-                        buf: vec![0; BATCH],
-                        used: 0,
-                        ack: Vec::new(),
-                        last: Instant::now(),
-                    });
+                    writers.push(writer);
                 }
             }
             let mut received = false;
@@ -207,9 +312,27 @@ pub fn serve(
                 });
                 last_probe = Instant::now();
             }
+            // Validate the shared continuation once, including while sockets stall.
+            if let Some(image) = &snapshot {
+                if tx.check_lag(&image.join).is_err() {
+                    discard_snapshot(&mut clients, &mut snapshot);
+                } else if image.created.elapsed() >= Duration::from_secs(30)
+                    && !clients
+                        .iter()
+                        .any(|c| matches!(c.position, Position::Snapshot(_)))
+                {
+                    snapshot = None;
+                }
+            }
             for _ in 0..32 {
-                let Ok(socket) = pending.try_recv() else {
-                    break;
+                let socket = match pending.try_recv() {
+                    Ok(socket) => socket,
+                    Err(TryRecvError::Empty) => break,
+                    // The helper only accelerates admission. The writer owns the listener.
+                    Err(TryRecvError::Disconnected) => match sub_in.accept() {
+                        Ok((socket, _)) => socket,
+                        Err(_) => break,
+                    },
                 };
                 if clients.len() == MAX_SUBSCRIBERS
                     || socket.set_nonblocking(true).is_err()
@@ -217,62 +340,51 @@ pub fn serve(
                 {
                     continue;
                 }
-                let reader = match cached {
-                    Some((r, created))
-                        if tx.pending(&r).is_ok()
-                            && (Instant::now().duration_since(created)
-                                < Duration::from_secs(30)
-                                || clients.iter().any(|c| c.remaining != 0)) =>
-                    {
-                        r
-                    }
-                    _ => {
-                        // In-flight snapshots from the old generation have already lost their tail.
-                        clients.retain(|c| c.remaining == 0);
-                        image.clear();
-                        let (snapshot, r) = tx.subscribe();
-                        for frame in snapshot {
-                            for part in frame.encode(&mut [0; HEADER]).unwrap() {
-                                image.extend_from_slice(part);
-                            }
-                        }
-                        cached = Some((r, Instant::now()));
-                        r
-                    }
-                };
+                if snapshot.is_none() {
+                    let Ok(image) = Snapshot::new(&tx) else { break };
+                    snapshot = Some(image);
+                }
                 clients.push(Subscriber {
                     socket,
-                    remaining: image.len(),
                     progress: Instant::now(),
-                    reader,
+                    position: Position::Snapshot(0),
                 });
             }
-            clients.retain_mut(|c| keep(c.step(&tx, &image)));
-            if !received {
+            if let Some(image) = &mut snapshot
+                && image.join.live().is_none()
+                && image.step(&tx).is_err()
+            {
+                discard_snapshot(&mut clients, &mut snapshot);
+            }
+            clients.retain_mut(|c| keep(c.step(&tx, snapshot.as_ref())));
+            let building = snapshot.as_ref().is_some_and(|s| s.join.live().is_none());
+            if !received && !building {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
         drop(stop);
-        acceptor.join().unwrap()
+        // Report helper failures only after the caller has stopped the topic.
+        acceptor?.join().map_err(|_| io::ErrorKind::Other)?
     })
 }
 
 pub fn run(publish: &str, subscribe: &str) -> io::Result<()> {
     let incoming = TcpListener::bind(publish)?;
     let outgoing = TcpListener::bind(subscribe)?;
-    let mut slots = vec![Slot::default(); 400_000];
-    let mut bytes = vec![0; 1_200_000_000];
-    let mut ring = vec![0; 64 << 20];
-    let log = Log::new(&mut slots, &mut bytes, now()).unwrap();
-    eprintln!(
+    let mut slots = buffer::<Slot>(400_000)?;
+    let mut bytes = buffer(1_200_000_000)?;
+    let mut ring = buffer(64 << 20)?;
+    let log = Log::new(&mut slots, &mut bytes, now()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let ring = Ring::new(&mut ring).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let tx = Fanout::new(log, ring);
+    writeln!(
+        io::stderr(),
         "publish {} subscribe {}",
         incoming.local_addr()?,
         outgoing.local_addr()?
-    );
-    serve(
-        incoming,
-        outgoing,
-        Fanout::new(log, &mut ring).unwrap(),
-        || true,
-    )
+    )?;
+    serve(incoming, outgoing, tx, || true)
 }
+
+#[cfg(test)]
+mod tests;

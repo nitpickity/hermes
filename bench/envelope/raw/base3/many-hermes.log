@@ -1,4 +1,0 @@
-10000 keys, 10320000 raw bytes, 100 consumers, 4 publishers, 5s stages
-all snapshots verified in 0.360s
-500/s: sent 5.000s, ack 5.001s, drained 5.006s; 250000 verified deliveries; scheduled-to-decode ms: p50 2.74 p99 4.45 max 13.21
-4000/s: sent 5.000s, ack 5.003s, drained 5.005s; 2000000 verified deliveries; scheduled-to-decode ms: p50 1.44 p99 3.74 max 8.26

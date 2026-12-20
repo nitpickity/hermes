@@ -1,5 +1,5 @@
+use hermes_core::{Entry, Fanout, Frame, HEADER, Log, Ring, Slot};
 use hermes_demo::{now, serve};
-use hermes_transfer::{Entry, Fanout, Frame, HEADER, Log, Slot};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
@@ -25,7 +25,7 @@ fn demo() -> io::Result<()> {
     let mut bytes = [0; 256];
     let mut ring = [0; 128];
     let log = Log::new(&mut slots, &mut bytes, now()).unwrap();
-    let tx = Fanout::new(log, &mut ring).unwrap();
+    let tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
     std::thread::scope(|scope| {
         let (stop, rx) = std::sync::mpsc::channel::<()>();
         let address = outgoing.local_addr()?;

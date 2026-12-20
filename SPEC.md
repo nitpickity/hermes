@@ -53,6 +53,8 @@ Applying `since` alone to an older copy can leave deleted keys behind.
 
 ## Capacity and failure
 
+Hermes Core v0.1 targets 32-bit and 64-bit pointer widths.
+
 The core uses `core` only: no `std`, `alloc`, dependencies or unsafe code.
 Construction borrows caller-owned storage for the log's lifetime and rejects
 invalid layouts with `InvalidStorage`. No operation allocates, performs I/O,
@@ -70,7 +72,7 @@ For `put` and `remove`, check failures in this order:
 2. `KeysFull` if the resulting key count exceeds its limit.
 3. `BytesFull` if the resulting payload exceeds its limit.
 
-Arithmetic never wraps. Every error preserves the previous observable state,
+Sequences, offsets and capacity calculations never wrap. Every error preserves the previous observable state,
 including time, sequence, entries, order and available capacity. The log never
 silently evicts a live entry. At sequence exhaustion reads, `advance` and
 removal of absent keys still work.
@@ -90,6 +92,25 @@ At time 10, with two slots and four payload bytes:
 
 The final head is 4. `since(2)` is empty both before and after `advance(20)`.
 No earlier version of A can reappear.
+
+## Storage invariants
+
+- Slot count and arena length fit in `u32`. The sentinel `u32::MAX` is
+  outside the range of valid slot indices.
+- Every live slot appears once in publication order and once in its hash
+  bucket. All other slots are free. A free slot has sequence zero, including
+  after storage reuse. A scan must never read its payload.
+- Live payloads lie inside the arena, in publication order, without
+  overlap. Their combined length equals the live byte count.
+- Packing moves bytes left. The packed prefix ends before or at the next
+  unread payload. A replacement releases its own slot and bytes before
+  the new payload is appended.
+- The next expiry check can run early. It must never run later than
+  the earliest live deadline.
+
+The [structural tests](hermes-core/src/log/tests.rs) check internal state.
+The [storage tests](hermes-core/tests/storage.rs) check observable behaviour
+against a reference map.
 
 ## Performance targets
 

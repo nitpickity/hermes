@@ -1,0 +1,328 @@
+use crate::Entry;
+use core::ops::Range;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Frame<'a> {
+    Put(Entry<'a>),
+    Delete { seq: u64, key: &'a [u8] },
+    Ready { head: u64 },
+}
+
+#[repr(u8)]
+pub(crate) enum Tag {
+    Put = 1,
+    Delete = 2,
+    Ready = 3,
+}
+
+impl TryFrom<u8> for Tag {
+    type Error = WireError;
+
+    fn try_from(byte: u8) -> Result<Self, WireError> {
+        match byte {
+            1 => Ok(Self::Put),
+            2 => Ok(Self::Delete),
+            3 => Ok(Self::Ready),
+            _ => Err(WireError::InvalidHeader),
+        }
+    }
+}
+
+/// Wire header size in bytes.
+pub const HEADER: usize = 25;
+
+#[repr(transparent)]
+pub(crate) struct Header([u8; HEADER]);
+
+impl Header {
+    // All multibyte fields are big-endian. The tag occupies byte zero.
+    const SEQ: Range<usize> = 1..9;
+    const EXPIRES_AT: Range<usize> = 9..17;
+    const KEY_LEN: Range<usize> = 17..21;
+    const VALUE_LEN: Range<usize> = 21..25;
+
+    pub(crate) fn prepare(
+        tag: Tag,
+        expires_at: u64,
+        key_len: usize,
+        value_len: usize,
+    ) -> Result<Self, WireError> {
+        let key_len = u32::try_from(key_len).map_err(|_| WireError::TooLarge)?;
+        let value_len = u32::try_from(value_len).map_err(|_| WireError::TooLarge)?;
+        let mut bytes = [0; HEADER];
+        bytes[0] = tag as u8;
+        bytes[Self::EXPIRES_AT].copy_from_slice(&expires_at.to_be_bytes());
+        bytes[Self::KEY_LEN].copy_from_slice(&key_len.to_be_bytes());
+        bytes[Self::VALUE_LEN].copy_from_slice(&value_len.to_be_bytes());
+        Ok(Self(bytes))
+    }
+
+    // The log assigns the sequence only after it accepts the mutation.
+    pub(crate) fn with_seq(mut self, seq: u64) -> [u8; HEADER] {
+        self.0[Self::SEQ].copy_from_slice(&seq.to_be_bytes());
+        self.0
+    }
+
+    // The fixed header and field ranges guarantee exact array lengths.
+    fn seq(&self) -> u64 {
+        u64::from_be_bytes(self.0[Self::SEQ].try_into().unwrap())
+    }
+
+    fn expires_at(&self) -> u64 {
+        u64::from_be_bytes(self.0[Self::EXPIRES_AT].try_into().unwrap())
+    }
+
+    fn key_len(&self) -> u32 {
+        u32::from_be_bytes(self.0[Self::KEY_LEN].try_into().unwrap())
+    }
+
+    fn value_len(&self) -> u32 {
+        u32::from_be_bytes(self.0[Self::VALUE_LEN].try_into().unwrap())
+    }
+
+    fn validated_tag(&self) -> Result<Tag, WireError> {
+        let tag = Tag::try_from(self.0[0])?;
+        let valid = match tag {
+            Tag::Put => true,
+            Tag::Delete => self.expires_at() == 0 && self.value_len() == 0,
+            Tag::Ready => self.expires_at() == 0 && self.key_len() == 0 && self.value_len() == 0,
+        };
+        valid.then_some(tag).ok_or(WireError::InvalidHeader)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WireError {
+    TooLarge,
+    InvalidHeader,
+    OutOfOrder,
+}
+
+impl<'a> Frame<'a> {
+    /// Scatter/gather slices: only the header needs scratch space.
+    pub fn encode<'b>(&self, header: &'b mut [u8; HEADER]) -> Result<[&'b [u8]; 3], WireError>
+    where
+        'a: 'b,
+    {
+        let (tag, seq, expires_at, key, value) = match *self {
+            Self::Put(entry) => (
+                Tag::Put,
+                entry.seq,
+                entry.expires_at,
+                entry.key,
+                entry.value,
+            ),
+            Self::Delete { seq, key } => (Tag::Delete, seq, 0, key, &[][..]),
+            Self::Ready { head } => (Tag::Ready, head, 0, &[][..], &[][..]),
+        };
+        *header = Header::prepare(tag, expires_at, key.len(), value.len())?.with_seq(seq);
+        Ok([header, key, value])
+    }
+
+    /// None means retain the input and supply more bytes. On success return the unconsumed suffix.
+    pub fn decode(input: &'a [u8]) -> Result<Option<(Self, &'a [u8])>, WireError> {
+        let Some((bytes, body)) = input.split_first_chunk::<HEADER>() else {
+            return Ok(None);
+        };
+        let header = Header(*bytes);
+        let tag = header.validated_tag()?;
+        // A complete frame must fit in one input slice. Check before narrowing.
+        let key_len = header.key_len();
+        let value_len = header.value_len();
+        if HEADER as u64 + u64::from(key_len) + u64::from(value_len) > isize::MAX as u64 {
+            return Err(WireError::TooLarge);
+        }
+        let seq = header.seq();
+        let Some((key, body)) = body.split_at_checked(key_len as usize) else {
+            return Ok(None);
+        };
+        let Some((value, rest)) = body.split_at_checked(value_len as usize) else {
+            return Ok(None);
+        };
+        let frame = match tag {
+            Tag::Put => Self::Put(Entry {
+                key,
+                value,
+                expires_at: header.expires_at(),
+                seq,
+            }),
+            Tag::Delete => Self::Delete { seq, key },
+            Tag::Ready => Self::Ready { head: seq },
+        };
+        Ok(Some((frame, rest)))
+    }
+}
+
+/// Tracks the source sequence independently of the replica's local log.
+#[derive(Default)]
+pub struct Cursor {
+    last_seq: u64,
+    live: bool,
+}
+
+impl Cursor {
+    /// Apply puts and deletes privately until Ready. Gaps are allowed
+    /// during the join. After Ready each sequence must be consecutive.
+    pub fn accept(&mut self, frame: Frame<'_>) -> Result<(), WireError> {
+        let seq = match frame {
+            Frame::Ready { head } if !self.live && head >= self.last_seq => {
+                self.live = true;
+                self.last_seq = head;
+                return Ok(());
+            }
+            Frame::Ready { .. } => return Err(WireError::OutOfOrder),
+            Frame::Put(entry) => entry.seq,
+            Frame::Delete { seq, .. } => seq,
+        };
+        if seq <= self.last_seq || (self.live && seq - self.last_seq != 1) {
+            return Err(WireError::OutOfOrder);
+        }
+        self.last_seq = seq;
+        Ok(())
+    }
+}
+
+#[test]
+fn wire_header_layout() {
+    let wire = [
+        1, // put
+        1, 2, 3, 4, 5, 6, 7, 8, // sequence
+        9, 10, 11, 12, 13, 14, 15, 16, // expiry
+        0, 0, 0, 1, // key length
+        0, 0, 0, 2, // value length
+        b'k', b'a', b'b',
+    ];
+    let frame = Frame::Put(Entry {
+        seq: 0x0102_0304_0506_0708,
+        expires_at: 0x090a_0b0c_0d0e_0f10,
+        key: b"k",
+        value: b"ab",
+    });
+    let mut header = [0; HEADER];
+    let parts = frame.encode(&mut header).unwrap();
+    assert!(parts.into_iter().flatten().eq(&wire));
+    assert_eq!(Frame::decode(&wire), Ok(Some((frame, &[][..]))));
+}
+
+#[test]
+fn wire_length_limits() {
+    // Test the size fields without allocating a multi-gigabyte payload.
+    let mut bytes = [0xff; HEADER];
+    bytes[0] = Tag::Put as u8;
+    if usize::BITS < 64 {
+        assert_eq!(Frame::decode(&bytes), Err(WireError::TooLarge));
+    } else {
+        assert_eq!(Frame::decode(&bytes), Ok(None));
+        let max = u32::MAX as usize;
+        let header = Header::prepare(Tag::Put, u64::MAX, max, max).unwrap();
+        assert_eq!(header.with_seq(u64::MAX), bytes);
+        for (key, value) in [(usize::MAX, 0), (0, usize::MAX)] {
+            assert!(matches!(
+                Header::prepare(Tag::Put, 0, key, value),
+                Err(WireError::TooLarge)
+            ));
+        }
+    }
+}
+
+#[test]
+fn cursor_rejects_gaps_and_never_wraps() {
+    let mut cursor = Cursor::default();
+    let delete = |seq| Frame::Delete { seq, key: b"k" };
+    cursor.accept(delete(2)).unwrap();
+    cursor.accept(delete(5)).unwrap();
+    assert_eq!(cursor.accept(delete(5)), Err(WireError::OutOfOrder));
+    assert_eq!(
+        cursor.accept(Frame::Ready { head: 4 }),
+        Err(WireError::OutOfOrder)
+    );
+    cursor.accept(Frame::Ready { head: u64::MAX - 2 }).unwrap();
+    assert_eq!(
+        cursor.accept(Frame::Ready { head: u64::MAX }),
+        Err(WireError::OutOfOrder)
+    );
+    assert_eq!(cursor.accept(delete(u64::MAX)), Err(WireError::OutOfOrder));
+    cursor.accept(delete(u64::MAX - 1)).unwrap();
+    cursor.accept(delete(u64::MAX)).unwrap();
+    for seq in [0, 1, u64::MAX] {
+        assert_eq!(cursor.accept(delete(seq)), Err(WireError::OutOfOrder));
+    }
+}
+
+#[test]
+fn wire_tags() {
+    let mut header = [0; HEADER];
+    for byte in 0..=u8::MAX {
+        header[0] = byte;
+        let decoded = Frame::decode(&header);
+        match byte {
+            1 => assert!(matches!(decoded, Ok(Some((Frame::Put(_), []))))),
+            2 => assert!(matches!(decoded, Ok(Some((Frame::Delete { .. }, []))))),
+            3 => assert!(matches!(decoded, Ok(Some((Frame::Ready { .. }, []))))),
+            _ => assert_eq!(decoded, Err(WireError::InvalidHeader)),
+        }
+    }
+}
+
+#[test]
+fn invalid_headers_fail_before_waiting_for_a_body() {
+    for (tag, expires_at, key_len, value_len) in [
+        (Tag::Delete, 1, 1, 0),
+        (Tag::Delete, 0, 1, 1),
+        (Tag::Ready, 1, 0, 0),
+        (Tag::Ready, 0, 1, 0),
+        (Tag::Ready, 0, 0, 1),
+    ] {
+        let header = Header::prepare(tag, expires_at, key_len, value_len).unwrap();
+        assert_eq!(Frame::decode(&header.0), Err(WireError::InvalidHeader));
+    }
+}
+
+#[test]
+fn fragmented_snapshot_then_live_delete() {
+    use crate::{Fanout, Log, Ring, Slot};
+
+    let mut slots = [Slot::default(); 2];
+    let mut bytes = [0; 8];
+    let mut log = Log::new(&mut slots, &mut bytes, 2).unwrap();
+    log.put(b"k", b"old", 9).unwrap();
+    log.put(b"k", b"", 8).unwrap();
+    log.put(b"x", b"gone", 2).unwrap();
+    let mut wire = [0; HEADER * 3 + 2];
+    let mut ring = [0; HEADER + 1];
+    let mut tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
+    let mut join = tx.rolling();
+    let mut used = 0;
+    while join.live().is_none() {
+        used += tx.stage(&mut join, &mut wire[used..]).unwrap();
+    }
+    tx.remove(b"k").unwrap();
+    wire[used..].copy_from_slice(tx.pending(&join.live().unwrap()).unwrap());
+    let mut cursor = Cursor::default();
+    let mut input = &wire[..];
+    for expected in [
+        Frame::Put(Entry {
+            key: b"k",
+            value: b"",
+            expires_at: 8,
+            seq: 2,
+        }),
+        Frame::Ready { head: 3 },
+        Frame::Delete { seq: 4, key: b"k" },
+    ] {
+        let (frame, rest) = Frame::decode(input).unwrap().unwrap();
+        for len in 0..input.len() - rest.len() {
+            assert_eq!(Frame::decode(&input[..len]), Ok(None));
+        }
+        assert_eq!(frame, expected);
+        cursor.accept(frame).unwrap();
+        input = rest;
+    }
+    assert!(input.is_empty());
+    assert_eq!(
+        cursor.accept(Frame::Delete { seq: 6, key: b"x" }),
+        Err(WireError::OutOfOrder)
+    );
+    wire[0] = 3;
+    assert_eq!(Frame::decode(&wire), Err(WireError::InvalidHeader));
+}

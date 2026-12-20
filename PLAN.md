@@ -1,37 +1,42 @@
-# Hermes acceptance checklist
+# Hermes
 
-- [x] Bounded storage, TTL, differential model, byte ring and partial writes.
-- [x] Baseline insertion, churn and compaction; remove the first measured bottleneck.
-- [x] TCP ingress, acknowledgements, live fanout and a consistent late join.
-- [x] Bound connection resources, isolate slow sockets and recover on reconnect.
-- [x] Exercise 300,000 keys, 1 GB, 500 writes/s, 300 TCP subscribers; check every delivery and tail latency.
-- [x] Review failure paths, simplify, document operation and reproduce results.
+## Before publication
 
-## Envelope v1
-- [x] Freeze protocol and checksum.
-- [x] Isolated storage and distribution baselines.
-- [x] Matched TCP matrix and failure accounting.
-- [x] Predeclare hypothesis, measure candidate and controls, decide.
-- [x] Reproduce figures, audit raw data, report limits.
+- [x] Review the public API. Consider typestate only where it prevents a concrete misuse.
+- [ ] Verify frame decoding on a 32-bit target. Check declared sizes at and above `isize::MAX`, including totals above `usize::MAX`.
+- [ ] Prove that public log operations preserve the [storage invariants](SPEC.md#storage-invariants) and cannot panic. Record supported targets and assumptions.
+- [ ] Test snapshot allocation failure with active readers. Preserve the log and live delivery.
 
-## Envelope v2
-- [x] Freeze additional ramps and live pacing protocol.
-- [x] Run both systems, retaining queue traces, failures and resource samples.
-- [x] Reconcile totals and publish observed limits and recovery behavior.
+## Host limits
 
-## Open question: can a snapshot follow a moving head?
+- [ ] Make frame, ring, arena and slot limits configurable at startup.
+- [ ] Separate connection limits, receive buffer size and per-turn work budgets.
+- [ ] Reject inconsistent limits and overflow before accepting writes.
 
-Assume an unknown workload. Specify budgets for live keys and bytes, retained
-history, snapshot memory, and batch size and age. Benchmark numbers are test
-cases, not design assumptions.
+## Optional persistence
 
-- [ ] Explore walking the live map in last-publication order between writes,
-  without copying the whole map, blocking the writer for the full traversal,
-  or keeping old versions. An overwrite moves a key to the tail, so a reader
-  may see it twice. The later publication wins.
-- [ ] Prove the replacement map matches the source at the handoff sequence.
-  Cover deletions of sent keys, expired superseding writes, cursor invalidation
-  and tail overrun. A scan alone cannot convey a key's disappearance.
-- [ ] Test progress under continuous churn. Compare chasing the head with
-  stopping at the initial sequence and replaying the retained tail from there.
-  Define recovery if the reader cannot catch up within budget.
+Keep the live log in RAM. Leave file I/O and sync policy to the host.
+
+- [ ] Save a consistent snapshot with its head, logical time, entry sequences and absolute deadlines.
+- [ ] Define restart sequence semantics. Rebuild indexes without assigning new sequences to restored entries.
+- [ ] Define the crash loss window and distinguish RAM acceptance from durable commit.
+- [ ] If ordered journaling is required, handle slow disks before the ring overwrites pending changes.
+- [ ] Test interrupted saves, truncated journals and expiry during downtime. Keep the last complete snapshot until its replacement is durable.
+
+### Research journal compaction
+
+- [ ] Treat persistence as a subscriber. Use a [rolling snapshot](hermes-core/FANOUT.md#rolling-snapshot) to build journal B while writes continue to journal A.
+- [ ] Replay B through `Ready(N)`, then apply consecutive mutations from `N + 1`. Verify recovery against the live log at equal logical time.
+- [ ] Catch B up through the switch sequence. Sync B and durably commit the switch before retiring A.
+- [ ] Force ring overrun during compaction. Discard B and retry while A remains authoritative.
+- [ ] Simulate crashes at each handoff step. Recover from A before the committed switch and B after it. Preserve all durably acknowledged effects.
+
+## Research transport compression
+
+Keep compression outside `hermes-core`. Use raw transport as the baseline.
+
+- [ ] Compare raw and streaming Zstd on representative traffic. Include snapshots, live updates around 4 KiB, occasional 300 KiB values and rare 2 MiB values.
+- [ ] Measure ingress and egress separately. Track wire bytes, broker CPU, buffer space and delivery latency as reader count grows.
+- [ ] Compress the live stream once per shard. Share compressed bytes across readers. Measure the effect of flush frequency on latency and compression ratio.
+- [ ] Test an independent Zstd frame starting at `N + 1` after `Ready(N)`. Verify fresh and recovering readers can join without prior compression history.
+- [ ] Stall one reader until it falls out of retention. Verify the writer and other readers keep making progress while it rejoins.
