@@ -1,31 +1,34 @@
 # Hermes
 
-## Before publication
+## Core v0.1
 
-- [x] Review the public API. Consider typestate only where it prevents a concrete misuse.
-- [ ] Verify frame decoding on a 32-bit target. Check declared sizes at and above `isize::MAX`, including totals above `usize::MAX`.
-- [ ] Prove that public log operations preserve the [storage invariants](SPEC.md#storage-invariants) and cannot panic. Record supported targets and assumptions.
-- [ ] Test snapshot allocation failure with active readers. Preserve the log and live delivery.
+Freeze `hermes-core` features and public API. Reopen for correctness fixes or a demonstrated missing capability.
+Keep `no_std`, caller-owned buffers, no allocation, no unsafe code and no external dependencies.
 
-## Host limits
+- [x] Implement [bounded storage](SPEC.md), expiry and failure-atomic writes.
+- [x] Implement [rolling snapshots, replay and live delivery](hermes-core/FANOUT.md).
+- [x] Review the public API. Keep join phases private. Release a reader only after staging `Ready`.
+- [x] Test convergence, lag recovery and clock skew with [deterministic simulations](hermes-core/tests/simulation.rs).
+- [x] Provide a [TCP demo](hermes-demo/README.md) with shared snapshots.
 
-- [ ] Make frame, ring, arena and slot limits configurable at startup.
-- [ ] Separate connection limits, receive buffer size and per-turn work budgets.
-- [ ] Reject inconsistent limits and overflow before accepting writes.
+## Next
+
+- [ ] Force snapshot allocation failure in the demo with a live reader and an active publisher. Reject the new join. Verify acknowledged data, continued delivery and a successful retry.
 
 ## Optional persistence
 
-Keep the live log in RAM. Leave file I/O and sync policy to the host.
+Research first. Keep the live log in RAM. Leave file I/O and sync policy to the host.
 
-- [ ] Save a consistent snapshot with its head, logical time, entry sequences and absolute deadlines.
+- [ ] Define RAM acceptance, durable acknowledgement and subscriber visibility. Specify the crash loss window for each policy.
+- [ ] Prototype a sequential journal. Batch writes and syncs. Release durable acknowledgements only through the last successfully synced sequence.
+- [ ] Bound pending journal bytes. Apply backpressure before losing unpersisted mutations. Test slow disks, full disks and sync failures.
 - [ ] Define restart sequence semantics. Rebuild indexes without assigning new sequences to restored entries.
-- [ ] Define the crash loss window and distinguish RAM acceptance from durable commit.
-- [ ] If ordered journaling is required, handle slow disks before the ring overwrites pending changes.
-- [ ] Test interrupted saves, truncated journals and expiry during downtime. Keep the last complete snapshot until its replacement is durable.
+- [ ] Test interrupted writes, truncated journals and expiry during downtime. Verify recovery of all durably acknowledged effects.
 
 ### Research journal compaction
 
 - [ ] Treat persistence as a subscriber. Use a [rolling snapshot](hermes-core/FANOUT.md#rolling-snapshot) to build journal B while writes continue to journal A.
+- [ ] Save the snapshot head, logical time, entry sequences and absolute deadlines.
 - [ ] Replay B through `Ready(N)`, then apply consecutive mutations from `N + 1`. Verify recovery against the live log at equal logical time.
 - [ ] Catch B up through the switch sequence. Sync B and durably commit the switch before retiring A.
 - [ ] Force ring overrun during compaction. Discard B and retry while A remains authoritative.
@@ -37,6 +40,35 @@ Keep compression outside `hermes-core`. Use raw transport as the baseline.
 
 - [ ] Compare raw and streaming Zstd on representative traffic. Include snapshots, live updates around 4 KiB, occasional 300 KiB values and rare 2 MiB values.
 - [ ] Measure ingress and egress separately. Track wire bytes, broker CPU, buffer space and delivery latency as reader count grows.
-- [ ] Compress the live stream once per shard. Share compressed bytes across readers. Measure the effect of flush frequency on latency and compression ratio.
+- [ ] Prototype compressing the live stream once per shard. Share compressed bytes across readers. Measure the effect of flush frequency on latency and compression ratio.
 - [ ] Test an independent Zstd frame starting at `N + 1` after `Ready(N)`. Verify fresh and recovering readers can join without prior compression history.
 - [ ] Stall one reader until it falls out of retention. Verify the writer and other readers keep making progress while it rejoins.
+- [ ] Decide whether bandwidth savings justify the CPU, memory and latency costs.
+
+## Production client
+
+- [ ] Build a Sans-I/O client with caller-supplied buffers. Test a TCP adapter against `hermes-demo`.
+- [ ] Batch publications. Match acknowledgements in order. Report unknown outcomes after disconnect.
+- [ ] Rebuild a private replica. Expose it at `Ready`. Apply consecutive updates and advance local time while idle.
+- [ ] Restart from an empty replica after disconnect, lag, invalid order or failed application of an update.
+
+## Production broker
+
+Start with one shard and one writer. Keep `hermes-demo` as a reference implementation.
+
+- [ ] Set frame, ring, arena and slot limits at startup. Reject inconsistent limits and overflow before accepting writes.
+- [ ] Separate connection limits, receive buffer size and per-turn work budgets.
+- [ ] Use non-blocking I/O. Bound pending work and isolate stalled or failed connections.
+- [ ] Measure publication rate, acknowledgement latency, reader lag and snapshot retries.
+- [ ] Test graceful shutdown with outstanding acknowledgements.
+
+## Before core publication
+
+- [ ] Verify frame decoding on a 32-bit target. Check declared sizes at and above `isize::MAX`, including totals above `usize::MAX`.
+- [ ] Prove that public log operations preserve the [storage invariants](SPEC.md#storage-invariants) and cannot panic. Record supported targets and assumptions.
+
+## Deferred scaling
+
+- [ ] Measure single-writer saturation before adding workers.
+- [ ] Evaluate fixed logical partitions and client-side slot routing. Define per-partition ordering and reader progress.
+- [ ] Test moving whole partitions between workers. Preserve the log, ring, readers and pending I/O across handoff.
