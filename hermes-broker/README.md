@@ -16,7 +16,8 @@ port. The broker prints both addresses on stderr.
 The [demo](examples/demo.rs) runs this same broker on ephemeral ports with
 one publisher and two subscribers. Run `cargo run -p hermes-broker --example demo`
 to check the full exchange. To embed the broker, `hermes_broker::serve`
-takes two bound listeners, a caller-owned `Topic` and a shutdown predicate.
+takes two bound listeners, `&mut Topic` and a shutdown predicate. The caller
+keeps the topic after shutdown or an error. See the [broker contract](SPEC.md).
 It uses the default I/O limits. The CLI also offers startup configuration.
 
 ## Recovering without reconnecting
@@ -50,8 +51,8 @@ At Ready, replace the whole visible map, including removal of any keys
 absent from the replacement. Then enforce consecutive live sequences again.
 The example uses the default frame limit and assumes a trusted source.
 
-Readers can share a snapshot captured after their loss. A reader may wait
-for older snapshot users to finish first. A second loss within 30 seconds,
+Readers that finish Resync wait for older snapshot users to finish.
+The writer captures a fresh snapshot for the waiting group. A second loss within 30 seconds,
 overrun during snapshot delivery, allocation failure, stalled output or
 a socket error can still require reconnecting. Allow one frame of scratch
 space on the writer and up to one unsent frame suffix plus a Resync header
@@ -105,15 +106,17 @@ only while bytes are pending. A turn performs the following work.
 1. Advance expiry and send pending subscriber data before reusing ring space.
 2. Flush pending publisher replies or read one batch per ready publisher.
    Apply complete frames in order and retain any unfinished frame.
-3. Drop stale snapshot continuations and accept up to 32 connections per
+3. Queue live batches and run the inline worker if present.
+4. Drop stale snapshot continuations and accept up to 32 connections per
    listener. Refuse excess connections. A failed snapshot reservation closes
    the new connection and leaves the topic and live readers intact.
-4. Queue live batches and run the inline worker if present.
 5. Stage one shared snapshot chunk. While building, poll without sleeping.
    Otherwise the wait lasts at most 100 ms so idle timeouts still run.
 
 A publisher with outstanding replies waits for them to drain before another
-read. Publishers time out after 60 seconds without progress. A subscriber
+read. On malformed input the broker drains replies for the valid prefix
+before closing, provided the connection still permits writes.
+Publishers time out after 60 seconds without progress. A subscriber
 that stalls for 30 seconds with pending data must
 reconnect and rebuild from an empty view. A completed snapshot may be
 reused while its continuation is retained, so a reconnect can see an earlier

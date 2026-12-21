@@ -148,11 +148,11 @@ fn main() -> io::Result<()> {
         encode(&mut live, Frame::Put(entry));
     }
 
-    let topic = Topic::from_log(log, &mut history).unwrap();
+    let mut topic = Topic::from_log(log, &mut history).unwrap();
     let running = AtomicBool::new(true);
     thread::scope(|scope| {
         let server = scope.spawn(|| {
-            serve(incoming, outgoing, topic, || {
+            serve(incoming, outgoing, &mut topic, || {
                 running.load(Ordering::Relaxed)
             })
         });

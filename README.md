@@ -59,7 +59,8 @@ cargo run --release --bin hermes-broker
 | [hermes-client](hermes-client/README.md) | Bounded publisher batches, ordered replies and subscriber views. `no_std` with caller-owned storage. |
 | [hermes-broker](hermes-broker/README.md) | Linux TCP server, single writer, outbound workers, examples and benchmarks. |
 
-See the [storage contract](SPEC.md), [topic guide](hermes-core/TOPIC.md)
+See the [storage contract](SPEC.md), [client contract](hermes-client/SPEC.md),
+[broker contract](hermes-broker/SPEC.md), [topic guide](hermes-core/TOPIC.md)
 and [wire format](hermes-client/README.md#wire-format).
 
 ## Check the workspace

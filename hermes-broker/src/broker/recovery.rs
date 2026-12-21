@@ -11,6 +11,9 @@ pub(crate) struct Recovery {
 // boundary. Return how far through the chunk to advance, including the
 // unsent suffix of the frame containing the last byte accepted by TCP.
 fn boundary(bytes: &[u8], sent: usize) -> io::Result<usize> {
+    if sent > bytes.len() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let mut through = 0;
     while through < sent {
         let (_, rest) = Frame::decode(&bytes[through..])
@@ -87,14 +90,15 @@ impl Subscriber {
         }
         let end = boundary(chunk, offset)?;
         let tail = &chunk[offset..end];
-        self.recovery
-            .pending
-            .try_reserve_exact(tail.len() + HEADER)?;
-        self.recovery.pending.extend_from_slice(tail);
         let mut header = [0; HEADER];
         Frame::Resync
             .encode(&mut header)
             .map_err(|_| io::ErrorKind::InvalidData)?;
+        // tail is a subslice of a single batch (at most isize::MAX bytes).
+        self.recovery
+            .pending
+            .try_reserve_exact(tail.len() + HEADER)?;
+        self.recovery.pending.extend_from_slice(tail);
         self.recovery.pending.extend_from_slice(&header);
         self.recovery.last = Some(Instant::now());
         self.position = Position::Resync;
@@ -145,36 +149,26 @@ pub(super) fn rejoin(
     topic: &Topic<'_>,
 ) {
     let waiting = |c: &Subscriber| matches!(c.position, Position::Resync) && !c.has_tail();
-    if !clients.iter().any(waiting) {
+    if !clients.iter().any(waiting)
+        || clients
+            .iter()
+            .any(|c| matches!(c.position, Position::Snapshot(_)))
+    {
         return;
     }
-    let active = clients
-        .iter()
-        .any(|c| matches!(c.position, Position::Snapshot(_)));
-    let eligible =
-        |c: &Subscriber, image: &SharedSnapshot| c.recovery.last.is_some_and(|t| t < image.created);
-    let fresh = !active
-        && clients
-            .iter()
-            .any(|c| waiting(c) && snapshot.as_ref().is_none_or(|image| !eligible(c, image)));
-    if fresh {
-        // Release the cached buffer before reserving another snapshot.
-        *snapshot = None;
-        match SharedSnapshot::new(topic) {
-            Ok(image) => *snapshot = Some(image),
-            Err(_) => {
-                clients.retain(|c| !waiting(c));
-                return;
-            }
+    // Establish freshness by writer order, never by comparing timestamps
+    // taken on different threads. Release the old buffer before reserving.
+    *snapshot = None;
+    match SharedSnapshot::new(topic) {
+        Ok(image) => *snapshot = Some(image),
+        Err(_) => {
+            clients.retain(|c| !waiting(c));
+            return;
         }
     }
-    if let Some(image) = snapshot {
-        for client in clients.iter_mut().filter(|c| waiting(c)) {
-            if fresh || eligible(client, image) {
-                client.position = Position::Snapshot(0);
-                client.progress = Instant::now();
-            }
-        }
+    for client in clients.iter_mut().filter(|c| waiting(c)) {
+        client.position = Position::Snapshot(0);
+        client.progress = Instant::now();
     }
 }
 
@@ -221,11 +215,11 @@ mod tests {
             let mut slots = [Slot::default(); 3];
             let mut arena = [0; 6];
             let mut ring = [0; HEADER + 2];
-            let topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
+            let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
             std::thread::scope(|scope| {
                 let (stop, rx) = mpsc::channel::<()>();
                 let server = scope.spawn(move || {
-                    serve_ready(incoming, outgoing, topic, &limits, || {
+                    serve_ready(incoming, outgoing, &mut topic, &limits, || {
                         matches!(rx.try_recv(), Err(TryRecvError::Empty))
                     })
                 });
@@ -236,7 +230,7 @@ mod tests {
                 let mut receive = |subscriber: &mut hermes_client::Subscriber<'_>,
                                    expected: Frame<'_>| {
                     read(&mut reader, expected);
-                    subscriber.apply(expected, 0).unwrap();
+                    subscriber.apply(expected).unwrap();
                 };
                 receive(&mut subscriber, Frame::Ready { head: 0 });
                 let mut publish = |frames: &[Frame<'_>]| {
@@ -308,5 +302,115 @@ mod tests {
             .unwrap();
         read(&mut reader, put(4, b"k"));
         read(&mut reader, Frame::Ready { head: 4 });
+    }
+
+    #[test]
+    fn staging_across_every_wrap_consumes_only_complete_frames() {
+        const PUT: usize = HEADER + 2;
+        const BOTH: usize = PUT + HEADER + 1;
+        for rotation in 0..BOTH {
+            let mut slots = [Slot::default()];
+            let mut arena = [0; 2];
+            let mut history = [0; BOTH];
+            let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
+            // The two frame lengths are consecutive, so steps of PUT visit
+            // every byte offset modulo BOTH.
+            for _ in 0..rotation {
+                topic.put(b"k", b"v", 0).unwrap();
+            }
+            let mut start = topic.subscribe();
+            topic.read(&mut start, &mut [0; HEADER]).unwrap();
+            topic.put(b"k", b"v", u64::MAX).unwrap();
+            topic.delete(b"k").unwrap();
+            let seq = rotation as u64 + 1;
+            let expected = [
+                wire(put(seq, b"k")),
+                wire(Frame::Delete {
+                    seq: seq + 1,
+                    key: b"k",
+                }),
+            ]
+            .concat();
+            for capacity in 0..=BOTH {
+                let mut out = Vec::with_capacity(capacity);
+                let mut reader = start;
+                let result = stage(&topic, &mut reader, &mut out);
+                if capacity < PUT {
+                    assert!(result.is_err());
+                    assert!(reader == start);
+                } else {
+                    result.unwrap();
+                    let n = if capacity == BOTH { BOTH } else { PUT };
+                    assert_eq!(out, &expected[..n]);
+                    if n < BOTH {
+                        stage(&topic, &mut reader, &mut out).unwrap();
+                        assert_eq!(out, &expected[n..]);
+                    }
+                    assert!(!topic.has_pending(&reader).unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_finishes_exactly_the_started_frame_at_every_byte_offset() {
+        let frames = [
+            wire(put(1, b"a")),
+            wire(Frame::Delete { seq: 2, key: b"a" }),
+            wire(put(3, b"")),
+        ];
+        let bytes = frames.concat();
+        let mut start = 0;
+        for frame in frames {
+            let end = start + frame.len();
+            assert_eq!(boundary(&bytes, start).unwrap(), start);
+            for sent in start + 1..=end {
+                assert_eq!(boundary(&bytes, sent).unwrap(), end);
+                assert!(boundary(&bytes[..end - 1], sent).is_err());
+            }
+            start = end;
+        }
+        assert!(boundary(&bytes, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn rejoin_waits_for_existing_readers_then_shares_a_fresh_view() {
+        let mut slots = [Slot::default()];
+        let mut arena = [0; 2];
+        let mut history = [0; HEADER + 2];
+        let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
+        let mut old = SharedSnapshot::new(&topic).unwrap();
+        old.step(&topic).unwrap();
+        // Even a misleading creation time cannot make Ready(0) eligible.
+        old.created = Instant::now() + Duration::from_secs(1);
+        let mut snapshot = Some(old);
+        topic.put(b"k", b"v", u64::MAX).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut clients = Vec::new();
+        for position in [Position::Snapshot(0), Position::Resync, Position::Resync] {
+            let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let mut client = Subscriber::new(listener.accept().unwrap().0, position);
+            client.recovery.last = Some(Instant::now());
+            clients.push(client);
+        }
+        rejoin(&mut clients, &mut snapshot, &topic);
+        assert!(
+            clients[1..]
+                .iter()
+                .all(|c| matches!(c.position, Position::Resync))
+        );
+        clients.remove(0);
+        rejoin(&mut clients, &mut snapshot, &topic);
+        assert!(
+            clients
+                .iter()
+                .all(|c| matches!(c.position, Position::Snapshot(0)))
+        );
+        let image = snapshot.as_mut().unwrap();
+        image.step(&topic).unwrap();
+        assert_eq!(
+            &image.bytes[..image.used],
+            [wire(put(1, b"k")), wire(Frame::Ready { head: 1 })].concat()
+        );
     }
 }

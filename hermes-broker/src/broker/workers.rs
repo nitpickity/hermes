@@ -282,6 +282,8 @@ impl Peer {
     // Combine queued batches without copying. A short write may stop anywhere,
     // including inside the first or last frame of a wrapped ring.
     fn write(&mut self, history: &VecDeque<Batch>, start: u128, budget: usize) -> io::Result<()> {
+        // send_ready retains only peers at or after start. Each join starts
+        // at end and writes stop there, so the distance fits history.len().
         let index = (self.batch - start) as usize;
         let mut slices = [IoSlice::new(&[]); MAX_SLICES];
         let mut used = 0;
@@ -305,6 +307,8 @@ impl Peer {
         if n == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }
+        // The socket accepted a prefix of exactly these slices. The first
+        // offset was checked above and all subsequent batches start at zero.
         for data in history.iter().skip(index) {
             let available = data.len() - self.offset;
             if n < available {
@@ -380,6 +384,8 @@ impl Output {
     fn recover(&mut self, all: bool) -> usize {
         let start = self.end - self.history.len() as u128;
         let mut closed = 0;
+        // Recover before removing the oldest batch. A caught-up peer is
+        // exactly at end with offset zero and needs no suffix.
         for peer in self.peers.extract_if(.., |p| all || p.batch == start) {
             let data = self
                 .history
@@ -542,6 +548,7 @@ impl Output {
             min = min.min(p.batch);
             true
         });
+        // min is in [start, end], including when the last peer disconnected.
         self.history.drain(..(min - start) as usize);
         if min == self.end {
             idle
@@ -800,6 +807,117 @@ mod tests {
                 .iter()
                 .all(|w| !w.state.lost.load(Ordering::Acquire))
         );
+    }
+
+    #[test]
+    fn bounded_handoff_delivery_and_recovery_schedules() {
+        #[derive(Clone, Copy, Debug)]
+        enum Action {
+            Publish,
+            Distribute,
+            Pump,
+            Reclaim,
+        }
+        let actions = [
+            Action::Publish,
+            Action::Distribute,
+            Action::Pump,
+            Action::Reclaim,
+        ];
+        // One frame of retention, one FIFO slot and a write budget smaller
+        // than a frame force loss while a peer or a message is in flight.
+        let limits = Limits {
+            queue: 1,
+            subscribers: 1,
+            ..Limits::tiny()
+        };
+        for mut code in 0..actions.len().pow(5) {
+            let trace: [_; 5] = std::array::from_fn(|_| {
+                let action = actions[code % actions.len()];
+                code /= actions.len();
+                action
+            });
+            let mut slots = [Slot::default()];
+            let mut arena = [0; 2];
+            let mut history = [0; HEADER + 2];
+            let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
+            let mut stream = topic.subscribe();
+            topic.read(&mut stream, &mut [0; HEADER]).unwrap();
+            let (socket, mut reader) = pair();
+            let mut clients = vec![Subscriber::new(socket, Position::Live(stream))];
+            let mut workers = Workers::start(&limits).unwrap();
+            workers.handoff(&mut clients, &topic);
+            assert!(clients.is_empty());
+            let mut published = 0u64;
+            for action in trace {
+                match action {
+                    Action::Publish => {
+                        published += 1;
+                        topic.put(b"k", &[published as u8], 9).unwrap();
+                    }
+                    Action::Distribute => {
+                        workers.distribute(&topic);
+                    }
+                    Action::Pump => {
+                        workers.pump();
+                    }
+                    Action::Reclaim => workers.reclaim(&mut clients),
+                }
+                assert_eq!(workers.active() + clients.len(), 1, "{trace:?}");
+            }
+
+            // Finish outstanding work without any more publications.
+            let started = Instant::now();
+            loop {
+                let retry = workers.distribute(&topic);
+                workers.pump();
+                workers.reclaim(&mut clients);
+                assert_eq!(workers.active() + clients.len(), 1, "{trace:?}");
+                let state = &workers.workers[0].state;
+                if !retry
+                    && !state.busy.load(Ordering::Acquire)
+                    && !state.lost.load(Ordering::Acquire)
+                {
+                    break;
+                }
+                assert!(started.elapsed() < Duration::from_secs(2), "{trace:?}");
+            }
+            let recovering = !clients.is_empty();
+            if let Some(client) = clients.first_mut() {
+                assert!(matches!(client.position, Position::Resync));
+                while client.has_tail() {
+                    client
+                        .write_resumable(&topic, None, limits.budget, &mut Vec::new())
+                        .unwrap();
+                }
+            }
+            drop(workers);
+            drop(clients);
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            let mut input = bytes.as_slice();
+            let mut delivered = 0;
+            while delivered < published {
+                let (frame, rest) = Frame::decode(input).unwrap().unwrap();
+                input = rest;
+                if frame == Frame::Resync {
+                    break;
+                }
+                delivered += 1;
+                assert_eq!(
+                    frame,
+                    Frame::Put(hermes_core::Entry {
+                        seq: delivered,
+                        key: b"k",
+                        value: &[delivered as u8],
+                        expires_at: 9,
+                    }),
+                    "{trace:?}"
+                );
+            }
+            assert!(input.is_empty(), "{trace:?}");
+            assert_eq!(recovering, delivered < published, "{trace:?}");
+        }
     }
 
     #[test]

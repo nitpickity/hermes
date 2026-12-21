@@ -138,7 +138,7 @@ pub fn run() -> io::Result<()> {
     let mut slots = buffer::<Slot>(limits.slots)?;
     let mut arena = buffer(limits.arena)?;
     let mut ring = buffer(limits.ring)?;
-    let topic = Topic::new(&mut slots, &mut arena, &mut ring, now())
+    let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, now())
         .map_err(|_| invalid("invalid topic storage"))?;
     let incoming = TcpListener::bind(publish)?;
     let outgoing = TcpListener::bind(subscribe)?;
@@ -149,7 +149,7 @@ pub fn run() -> io::Result<()> {
         incoming.local_addr()?,
         outgoing.local_addr()?
     )?;
-    serve_ready(incoming, outgoing, topic, &limits, running)
+    serve_ready(incoming, outgoing, &mut topic, &limits, running)
 }
 
 fn watch(socket: &impl AsRawFd, events: i16) -> Interest {
@@ -186,9 +186,20 @@ fn admit(listener: &TcpListener, retry: &mut Option<Instant>, mut add: impl FnMu
 pub(super) fn serve_ready(
     incoming: TcpListener,
     outgoing: TcpListener,
-    mut topic: Topic<'_>,
+    topic: &mut Topic<'_>,
     limits: &Limits,
     running: impl Fn() -> bool,
+) -> io::Result<()> {
+    serve_with_poll(incoming, outgoing, topic, limits, running, linux::wait)
+}
+
+fn serve_with_poll(
+    incoming: TcpListener,
+    outgoing: TcpListener,
+    topic: &mut Topic<'_>,
+    limits: &Limits,
+    running: impl Fn() -> bool,
+    mut poll: impl FnMut(&mut [Interest], i32) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut set = Vec::new();
     set.try_reserve_exact(limits.validate()?)?;
@@ -223,7 +234,7 @@ pub(super) fn serve_ready(
         }
         if draining.is_none() {
             workers.reclaim(&mut clients);
-            recovery::rejoin(&mut clients, &mut snapshot, &topic);
+            recovery::rejoin(&mut clients, &mut snapshot, topic);
         }
         set.clear();
         for (listener, failed) in [&incoming, &outgoing].into_iter().zip(retry.iter_mut()) {
@@ -284,7 +295,7 @@ pub(super) fn serve_ready(
         } else {
             100
         };
-        if let Err(e) = linux::wait(&mut set, timeout.min(worker_timeout)) {
+        if let Err(e) = poll(&mut set, timeout.min(worker_timeout)) {
             if e.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
@@ -310,27 +321,27 @@ pub(super) fn serve_ready(
             match reads.next().map(|p| p.ready) {
                 Some(0) => true,
                 Some(WRITE) => {
-                    keep(c.write_resumable(&topic, snapshot.as_ref(), limits.budget, &mut scratch))
+                    keep(c.write_resumable(topic, snapshot.as_ref(), limits.budget, &mut scratch))
                 }
                 // Subscribers never send bytes. Input, hangup or error ends the stream.
                 _ => false,
             }
         });
         if draining.is_none() {
-            workers.handoff(&mut clients, &topic);
+            workers.handoff(&mut clients, topic);
         }
         let mut writes = set[boundary..].iter();
         writers.retain_mut(|w| {
-            if writes.next().is_some_and(|p| p.ready == 0) {
+            let Some(event) = writes.next() else {
+                return false;
+            };
+            if event.ready == 0 {
                 return true;
             }
-            if !w.ack.is_empty() {
-                keep(w.flush_ack())
-            } else {
-                keep(w.step(&mut topic, limits.frame, limits.budget))
-            }
+            // An error or hangup alone is not permission to read a command.
+            event.ready & event.events != 0 && w.service(topic, limits.frame, limits.budget)
         });
-        retry_delivery = workers.distribute(&topic);
+        retry_delivery = workers.distribute(topic);
         worker_timeout = workers.pump();
         if let Some(image) = &snapshot {
             if topic.has_pending(&image.subscription).is_err() {
@@ -343,7 +354,13 @@ pub(super) fn serve_ready(
                 snapshot = None;
             }
         }
-        if set[0].ready != 0 {
+        // An exceptional listener event must not cause an accept spin.
+        for (listener, failed) in set[..2].iter().zip(&mut retry) {
+            if listener.ready != 0 && listener.ready & READ == 0 {
+                *failed = Some(Instant::now());
+            }
+        }
+        if set[0].ready & READ != 0 {
             admit(&incoming, &mut retry[0], |socket| {
                 if writers.len() < limits.publishers
                     && let Ok(w) = Publisher::new(socket, limits.receive)
@@ -352,7 +369,7 @@ pub(super) fn serve_ready(
                 }
             });
         }
-        if set[1].ready != 0 {
+        if set[1].ready & READ != 0 {
             admit(&outgoing, &mut retry[1], |socket| {
                 if clients.len() + workers.active() >= limits.subscribers
                     || socket.set_nonblocking(true).is_err()
@@ -361,7 +378,7 @@ pub(super) fn serve_ready(
                     return;
                 }
                 if snapshot.is_none() {
-                    match SharedSnapshot::new(&topic) {
+                    match SharedSnapshot::new(topic) {
                         Ok(image) => snapshot = Some(image),
                         Err(e) => {
                             let _ = writeln!(io::stderr(), "snapshot unavailable: {e}");
@@ -374,7 +391,7 @@ pub(super) fn serve_ready(
         }
         if let Some(image) = &mut snapshot
             && !image.subscription.is_ready()
-            && image.step(&topic).is_err()
+            && image.step(topic).is_err()
         {
             discard_snapshot(&mut clients, &mut snapshot);
         }
@@ -486,11 +503,11 @@ mod tests {
         let mut slots = [Slot::default()];
         let mut arena = vec![0; limits.arena];
         let mut ring = vec![0; limits.ring];
-        let topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
+        let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
         std::thread::scope(|scope| {
             let (stop, rx) = mpsc::channel::<()>();
             let server = scope.spawn(move || {
-                serve_ready(incoming, outgoing, topic, &limits, || {
+                serve_ready(incoming, outgoing, &mut topic, &limits, || {
                     matches!(rx.try_recv(), Err(TryRecvError::Empty))
                 })
             });
@@ -541,7 +558,7 @@ mod tests {
         let mut slots = [Slot::default()];
         let mut arena = [0; 2];
         let mut ring = [0; HEADER + 2];
-        let topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
+        let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
         let mut batch = Vec::new();
         for key in [b"a", b"b"] {
             let frame = Frame::Put(Entry {
@@ -564,7 +581,7 @@ mod tests {
         };
         // One turn to accept and one to read, then stop before flushing.
         let calls = std::cell::Cell::new(0);
-        serve_ready(incoming, outgoing, topic, &limits, || {
+        serve_ready(incoming, outgoing, &mut topic, &limits, || {
             calls.set(calls.get() + 1);
             calls.get() <= 4
         })
@@ -572,5 +589,78 @@ mod tests {
         let mut ack = Vec::new();
         writer.read_to_end(&mut ack).unwrap();
         assert_eq!(ack, [0, 1]);
+    }
+
+    #[test]
+    fn failed_poll_never_dispatches_and_the_caller_keeps_acknowledged_data() {
+        let incoming = TcpListener::bind("127.0.0.1:0").unwrap();
+        let outgoing = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut writer = TcpStream::connect(incoming.local_addr().unwrap()).unwrap();
+        writer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut slots = [Slot::default()];
+        let mut arena = [0; 2];
+        let mut history = [0; HEADER + 2];
+        let mut topic = Topic::new(&mut slots, &mut arena, &mut history, now()).unwrap();
+        let entry = Entry {
+            seq: 0,
+            key: b"k",
+            value: b"v",
+            expires_at: u64::MAX,
+        };
+        let command = Frame::Put(entry).encode(&mut [0; HEADER]).unwrap().concat();
+        writer.write_all(&command).unwrap();
+        let mut faults = [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::OutOfMemory,
+        ]
+        .into_iter();
+        let mut flushing = false;
+        let start = Instant::now();
+        let result = serve_with_poll(
+            incoming,
+            outgoing,
+            &mut topic,
+            &Limits::tiny(),
+            || true,
+            |set, timeout| {
+                assert!(start.elapsed() < Duration::from_secs(3));
+                if let Some(publisher) = set.get_mut(2) {
+                    if publisher.events == WRITE {
+                        flushing = true;
+                        if let Some(fault) = faults.next() {
+                            // Results of a failed wait are unusable even if bits are set.
+                            publisher.ready = WRITE;
+                            return Err(fault.into());
+                        }
+                    } else if flushing {
+                        assert_eq!(faults.len(), 0);
+                        publisher.ready = READ;
+                        return Err(io::ErrorKind::InvalidInput.into());
+                    }
+                }
+                linux::wait(set, timeout)
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        let mut ack = Vec::new();
+        writer.read_to_end(&mut ack).unwrap();
+        assert_eq!(ack, [0]);
+        let mut stream = topic.subscribe();
+        let mut out = [0; HEADER + 2];
+        let n = topic.read(&mut stream, &mut out).unwrap();
+        assert_eq!(
+            Frame::decode(&out[..n]),
+            Ok(Some((Frame::Put(Entry { seq: 1, ..entry }), &[][..])))
+        );
+        let n = topic.read(&mut stream, &mut out).unwrap();
+        assert_eq!(
+            Frame::decode(&out[..n]),
+            Ok(Some((Frame::Ready { head: 1 }, &[][..])))
+        );
+        topic.delete(b"k").unwrap();
+        assert!(topic.has_pending(&stream).unwrap());
     }
 }

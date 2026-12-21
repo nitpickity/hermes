@@ -12,7 +12,7 @@ is a value, never a deletion. The log owns a copy of each live key and value.
 
 The caller supplies the initial time and all subsequent time readings as
 `u64` Unix seconds. Deadlines are absolute. An entry is live exactly while
-`now < expires_at`. Only `advance` changes `now`.
+`now < expires_at`. Only `advance` changes the time returned by `now()`.
 
 The log starts empty at sequence zero. `head()` returns the last assigned
 sequence, even if the log is now empty. Sequences are local to one log lifetime.
@@ -20,6 +20,7 @@ sequence, even if the log is now empty. Sequences are local to one log lifetime.
 ## Operations
 
 ```rust
+fn now(&self) -> u64;
 fn head(&self) -> u64;
 fn len(&self) -> usize;
 fn get(&self, key: &[u8]) -> Option<Entry<'_>>;

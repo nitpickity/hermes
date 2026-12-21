@@ -49,11 +49,11 @@ fn main() -> io::Result<()> {
     let mut slots = [Slot::default(); 8];
     let mut bytes = [0; 256];
     let mut history = [0; 128];
-    let topic = Topic::new(&mut slots, &mut bytes, &mut history, now()).map_err(invalid)?;
+    let mut topic = Topic::new(&mut slots, &mut bytes, &mut history, now()).map_err(invalid)?;
     std::thread::scope(|scope| {
         let (stop, rx) = std::sync::mpsc::channel::<()>();
         let server = scope.spawn(move || {
-            serve(incoming, outgoing, topic, || {
+            serve(incoming, outgoing, &mut topic, || {
                 matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
             })
         });
@@ -132,4 +132,61 @@ fn disconnect_after_one_reply_leaves_one_unknown_outcome() {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         assert!(err.to_string().contains("unknown outcomes = 1"));
     });
+}
+
+#[test]
+fn broken_resync_cannot_publish_the_partial_view() {
+    use hermes_core::{Entry, Frame, HEADER};
+    for malformed in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = Reader::new(socket);
+        let mut slots = [Slot::default(); 2];
+        let mut bytes = [0; 4];
+        let mut client = Subscriber::new(&mut slots, &mut bytes, 0).unwrap();
+        let put = |seq, key| {
+            Frame::Put(Entry {
+                key,
+                value: b"v",
+                expires_at: u64::MAX,
+                seq,
+            })
+        };
+        for frame in [
+            put(1, b"a"),
+            Frame::Ready { head: 1 },
+            Frame::Resync,
+            put(2, b"b"),
+        ] {
+            let mut out = [0; HEADER + 2];
+            let n = frame.encode_into(&mut out).unwrap();
+            writer.write_all(&out[..n]).unwrap();
+        }
+        if malformed {
+            writer.write_all(&[0; HEADER]).unwrap();
+        }
+        drop(writer);
+        let error = loop {
+            if let Err(error) = reader.read(&mut client) {
+                break error;
+            }
+        };
+        let expected = if malformed {
+            io::ErrorKind::InvalidData
+        } else {
+            io::ErrorKind::UnexpectedEof
+        };
+        assert_eq!(error.kind(), expected);
+        assert_eq!(
+            client.apply(Frame::Ready { head: 2 }),
+            Err(hermes_client::Error::Disconnected)
+        );
+        assert_eq!(client.head(), Some(1));
+        assert_eq!(client.get(b"a"), Some(&b"v"[..]));
+        assert_eq!(client.get(b"b"), None);
+    }
 }

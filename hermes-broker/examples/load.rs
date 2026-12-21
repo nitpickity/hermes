@@ -116,10 +116,10 @@ fn main() {
     }
     let running = AtomicBool::new(true);
     let epoch = Instant::now();
+    let mut topic = Topic::from_log(log, &mut history).unwrap();
     thread::scope(|scope| {
-        let topic = Topic::from_log(log, &mut history).unwrap();
         let server = scope.spawn(|| {
-            serve(incoming, outgoing, topic, || {
+            serve(incoming, outgoing, &mut topic, || {
                 running.load(Ordering::Relaxed)
             })
             .unwrap()

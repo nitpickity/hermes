@@ -46,6 +46,7 @@ impl<'a> Batch<'a> {
             &self.buf[..self.used],
             Replies {
                 pending: self.count,
+                failed: false,
             },
         )
     }
@@ -59,6 +60,7 @@ pub enum Ack {
 
 pub struct Replies {
     pending: usize,
+    failed: bool,
 }
 
 impl Replies {
@@ -67,15 +69,20 @@ impl Replies {
         self.pending
     }
 
-    /// Consume one reply in command order. Discard the connection on error.
+    /// Consume one reply in command order. An error freezes the unknown
+    /// count and rejects further replies. Discard the connection on error.
     pub fn accept(&mut self, byte: u8) -> Result<Ack, WireError> {
-        if self.pending == 0 {
+        if self.failed || self.pending == 0 {
             return Err(WireError::OutOfOrder);
         }
         let ack = match byte {
             0 => Ack::Accepted,
             1 => Ack::Rejected,
-            _ => return Err(WireError::InvalidHeader),
+            _ => {
+                // Further bytes cannot be matched to commands reliably.
+                self.failed = true;
+                return Err(WireError::InvalidHeader);
+            }
         };
         self.pending -= 1;
         Ok(ack)
@@ -139,8 +146,17 @@ impl<'a> Subscriber<'a> {
         self.visible.is_empty()
     }
 
-    /// Advance expiry even while idle. Supply nondecreasing Unix seconds.
+    /// Stop accepting frames after transport or decoding failure. The last
+    /// complete view remains readable and can still expire.
+    pub fn disconnect(&mut self) {
+        self.session = None;
+    }
+
+    /// Advance expiry even while idle. Reversed time leaves both views and
+    /// the subscription unchanged.
     pub fn advance(&mut self, now: u64) -> Result<(), StorageError> {
+        // Both active views start at the same time and advance together.
+        // The only possible error, reversed time, is caught by the first call.
         self.visible.advance(now)?;
         if let Some(session) = &mut self.session
             && session.validator.live_head().is_none()
@@ -150,13 +166,9 @@ impl<'a> Subscriber<'a> {
         Ok(())
     }
 
-    /// Accept one decoded frame. A failed update terminates this subscription
-    /// so a later Ready cannot expose an incomplete replacement.
-    pub fn apply(&mut self, frame: Frame<'_>, now: u64) -> Result<(), Error> {
-        if let Err(error) = self.advance(now) {
-            self.session = None;
-            return Err(Error::Storage(error));
-        }
+    /// Apply one decoded frame at the last explicitly supplied time.
+    /// On error, disconnect without changing the visible view or its head.
+    pub fn apply(&mut self, frame: Frame<'_>) -> Result<(), Error> {
         // Restore the subscription only after validation and application succeed.
         let mut session = self.session.take().ok_or(Error::Disconnected)?;
         session.validator.accept(frame).map_err(Error::Protocol)?;
@@ -169,7 +181,8 @@ impl<'a> Subscriber<'a> {
         match frame {
             Frame::Resync => {
                 let (slots, arena) = session.staging.into_storage();
-                session.staging = Log::new(slots, arena, now).map_err(Error::Storage)?;
+                session.staging =
+                    Log::new(slots, arena, self.visible.now()).map_err(Error::Storage)?;
             }
             Frame::Ready { .. } => core::mem::swap(&mut self.visible, &mut session.staging),
             Frame::Put(e) => {

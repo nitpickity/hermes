@@ -48,6 +48,8 @@ Keep compression outside `hermes-core`. Use raw transport as the baseline.
 - [x] Batch publications. Match acknowledgements in order. Report unknown outcomes after disconnect.
 - [x] Rebuild a private view. Expose it at `Ready`. Apply consecutive updates and advance local time while idle.
 - [x] Rebuild on `Resync` while keeping the previous view visible until `Ready`.
+- [x] Specify [client guarantees](hermes-client/SPEC.md). Separate time advancement from applying frames and freeze unknown outcomes after invalid replies.
+- [x] Check bounded subscriber traces against an independent map and test real topic delivery through resync and expiry.
 - [ ] Automate reconnect with an empty view after disconnect, invalid order or failed application of an update.
 
 ## Production broker
@@ -62,6 +64,10 @@ Keep one shard and one writer. The [demo](hermes-broker/examples/demo.rs) runs t
 - [x] Measure publication rate, acknowledgement latency and fanout on [loopback](hermes-broker/benchmarks/README.md).
 - [ ] Measure reader lag and snapshot retries under sustained load.
 - [x] Test graceful shutdown with outstanding acknowledgements.
+- [x] Write the [broker contract](hermes-broker/SPEC.md). Keep the caller’s topic on I/O failure and preserve valid replies before malformed input.
+- [x] Inject poll and socket failures and enumerate short writes, frame cuts and history wrap positions.
+- [x] Enumerate short inline worker schedules after handoff. Check admission counts and byte delivery through loss and return.
+- [ ] Extend bounded schedule checks to concurrent worker interleavings and shutdown.
 
 ## Before core publication
 

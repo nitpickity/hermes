@@ -28,11 +28,11 @@ fn invalid_publishers_leave_acknowledged_data_intact() {
     let mut slots = [Slot::default()];
     let mut arena = [0; 2];
     let mut ring = [0; HEADER + 2];
-    let topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
+    let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
     std::thread::scope(|scope| {
         let (stop, running) = mpsc::channel::<()>();
         let server = scope.spawn(move || {
-            serve(publishers, subscribers, topic, || {
+            serve(publishers, subscribers, &mut topic, || {
                 matches!(running.try_recv(), Err(TryRecvError::Empty))
             })
         });
@@ -198,7 +198,7 @@ fn failed_snapshot_reservation_only_rejects_the_new_join() {
         let mut slots = [Slot::default(); 3];
         let mut arena = [0; 6];
         let mut ring = [0; HEADER + 2];
-        let topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
+        let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
         std::thread::scope(|scope| {
             let (stop, rx) = mpsc::channel::<()>();
             let server = scope.spawn(move || {
@@ -207,7 +207,7 @@ fn failed_snapshot_reservation_only_rejects_the_new_join() {
                 broker::serve_ready(
                     publishers,
                     subscribers,
-                    topic,
+                    &mut topic,
                     &broker::Limits::test_workers(workers),
                     running,
                 )
@@ -243,5 +243,159 @@ fn failed_snapshot_reservation_only_rejects_the_new_join() {
             drop(stop);
             server.join().unwrap().unwrap();
         });
+    }
+}
+
+// Force read boundaries, one-byte writes, and retryable failures without
+// depending on how Linux coalesces TCP segments.
+#[derive(Default)]
+struct Transport<'a> {
+    input: &'a [u8],
+    sent: Vec<u8>,
+    fault: Option<io::ErrorKind>,
+    write_zero: bool,
+}
+
+impl Read for Transport<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if let Some(kind) = self.fault.take() {
+            return Err(kind.into());
+        }
+        self.input.read(out)
+    }
+}
+
+impl Write for Transport<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if let Some(kind) = self.fault.take() {
+            return Err(kind.into());
+        }
+        if self.write_zero {
+            return Ok(0);
+        }
+        self.sent.push(data[0]);
+        Ok(1)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn wire(frame: Frame<'_>) -> Vec<u8> {
+    frame.encode(&mut [0; HEADER]).unwrap().concat()
+}
+
+fn put(seq: u64, key: &[u8]) -> Frame<'_> {
+    Frame::Put(Entry {
+        seq,
+        key,
+        value: b"v",
+        expires_at: u64::MAX,
+    })
+}
+
+#[test]
+fn command_prefix_is_independent_of_read_boundaries_and_transient_errors() {
+    const LIMIT: usize = HEADER + 2;
+    let valid = [
+        wire(put(0, b"a")),
+        wire(put(0, b"b")),                        // key capacity
+        wire(Frame::Delete { seq: 0, key: b"b" }), // absent
+        wire(Frame::Delete { seq: 0, key: b"a" }),
+        wire(put(0, b"b")),
+    ]
+    .concat();
+    let live = [
+        wire(put(1, b"a")),
+        wire(Frame::Delete { seq: 2, key: b"a" }),
+        wire(put(3, b"b")),
+    ]
+    .concat();
+    for invalid in [
+        vec![0; HEADER],
+        wire(Frame::Ready { head: 0 }),
+        wire(Frame::Resync),
+        wire(put(1, b"x")),
+        wire(put(0, b"xx")), // oversized even when fragmented
+    ] {
+        let input = [
+            &valid[..],
+            &invalid,
+            &wire(Frame::Delete { seq: 0, key: b"b" }),
+        ]
+        .concat();
+        for split in 1..=input.len() {
+            let mut slots = [Slot::default()];
+            let mut arena = [0; 2];
+            let mut history = [0; LIMIT * 3];
+            let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
+            let mut stream = topic.subscribe();
+            topic.read(&mut stream, &mut [0; HEADER]).unwrap();
+            let socket = Transport {
+                input: &input,
+                ..Transport::default()
+            };
+            let mut publisher = Publisher::with_io(socket, input.len()).unwrap();
+            let mut open = true;
+            for step in 0..10 {
+                for kind in [io::ErrorKind::Interrupted, io::ErrorKind::WouldBlock] {
+                    let used = publisher.used;
+                    let outstanding = publisher.ack.clone();
+                    let progress = publisher.last;
+                    let unread = publisher.socket.input;
+                    let sent = publisher.socket.sent.len();
+                    publisher.socket.fault = Some(kind);
+                    assert!(publisher.service(&mut topic, LIMIT, split));
+                    assert_eq!(publisher.used, used);
+                    assert_eq!(publisher.ack, outstanding);
+                    assert_eq!(publisher.last, progress);
+                    assert_eq!(publisher.socket.input, unread);
+                    assert_eq!(publisher.socket.sent.len(), sent);
+                }
+                let budget = if step == 0 { split } else { input.len() };
+                open = publisher.service(&mut topic, LIMIT, budget);
+                if !open {
+                    break;
+                }
+            }
+            assert!(!open);
+            assert_eq!(publisher.socket.sent, [0, 1, 0, 0, 0], "split {split}");
+            assert_eq!(topic.pending(&stream).unwrap(), live);
+            let mut snapshot = topic.subscribe();
+            let mut out = [0; LIMIT];
+            let n = topic.read(&mut snapshot, &mut out).unwrap();
+            assert_eq!(&out[..n], wire(put(3, b"b")));
+            let n = topic.read(&mut snapshot, &mut out).unwrap();
+            assert_eq!(&out[..n], wire(Frame::Ready { head: 3 }));
+        }
+    }
+}
+
+#[test]
+fn failed_ack_write_never_repeats_or_rolls_back_a_command() {
+    let command = wire(put(0, b"a"));
+    for fault in [
+        None,
+        Some(io::ErrorKind::BrokenPipe),
+        Some(io::ErrorKind::ConnectionReset),
+    ] {
+        let mut slots = [Slot::default()];
+        let mut arena = [0; 2];
+        let mut history = [0; HEADER + 2];
+        let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
+        let mut stream = topic.subscribe();
+        topic.read(&mut stream, &mut [0; HEADER]).unwrap();
+        let socket = Transport {
+            input: &command,
+            ..Transport::default()
+        };
+        let mut publisher = Publisher::with_io(socket, command.len()).unwrap();
+        assert!(publisher.service(&mut topic, command.len(), command.len()));
+        publisher.socket.fault = fault;
+        publisher.socket.write_zero = fault.is_none();
+        assert!(!publisher.service(&mut topic, command.len(), command.len()));
+        assert!(publisher.socket.sent.is_empty());
+        assert_eq!(topic.pending(&stream).unwrap(), wire(put(1, b"a")));
     }
 }

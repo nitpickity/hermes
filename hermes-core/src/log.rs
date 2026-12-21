@@ -126,6 +126,11 @@ impl<'a> Log<'a> {
         (self.slots, self.arena)
     }
 
+    /// The caller-supplied time of the last successful advance or construction.
+    pub fn now(&self) -> u64 {
+        self.now
+    }
+
     pub fn head(&self) -> u64 {
         self.head_seq
     }

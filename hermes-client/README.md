@@ -3,7 +3,7 @@
 `hermes-client` is a Sans-I/O Rust library. It uses `no_std`, borrows its
 storage and depends only on [hermes-core](../hermes-core/README.md).
 The host supplies transport, framing via `Frame::decode` and Unix time.
-See the [TCP adapter](../hermes-broker/examples/support/mod.rs) and
+See the [client contract](SPEC.md), [TCP adapter](../hermes-broker/examples/support/mod.rs) and
 [complete demo](../hermes-broker/examples/demo.rs).
 
 ```sh
@@ -16,13 +16,15 @@ cargo run -p hermes-broker --example demo
   and feed each reply byte to `accept()` in order. If transport fails,
   `pending()` counts the outcomes still unknown. For large batches, read
   replies concurrently so neither socket direction blocks the other.
+  A malformed reply freezes the pending count. Discard the connection.
 - **Subscriber.** Give `Subscriber::new` slot and payload buffers sized for two
   views. Each half must fit one complete view, including [expiry overlap](../hermes-core/TOPIC.md#expiry-and-subscriber-capacity).
-  Pass complete frames to `apply` and call `advance` while idle. Supply
-  nondecreasing Unix seconds. `head()` is absent until the first Ready.
+  Call `advance(now)` before applying a group of frames and while idle.
+  Supply nondecreasing Unix seconds. `apply(frame)` uses that time.
+  `head()` is absent until the first Ready.
   During recovery `is_live()` is false and `get` reads the last complete
-  view with local expiry. On error, drop the subscriber and reconnect with
-  fresh state. The same buffers can be reused.
+  view with local expiry. A failed frame disconnects the subscriber.
+  A reversed clock reading can be corrected and retried.
 
 ## Wire format
 
@@ -74,8 +76,9 @@ the outcome unknown. Idle publisher connections time out after 60 seconds.
 5. On Resync during live delivery, repeat steps 2 and 3. Keep expiring the
    old map until the replacement is ready. Replace the entire map at Ready,
    whose head must be at least the last live sequence before Resync.
-6. On disconnect, invalid order or a failed update, discard the view
-   and reconnect with a fresh map.
+6. On EOF or a decoding or transport failure, call `disconnect()` if you
+   keep the subscriber. Its last view remains readable and may be stale.
+   Reconnect with a new subscriber. You can reuse the same buffers.
 
 The writer builds one [shared snapshot](../hermes-core/TOPIC.md#sharing-a-snapshot).
 Each socket drains it independently. The cache can be reused for 30 seconds

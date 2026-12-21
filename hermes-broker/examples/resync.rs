@@ -21,16 +21,7 @@ fn main() -> io::Result<()> {
                 println!("Ready({head}), {} keys currently visible", subscriber.len())
             }
             Ok(None) => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
+            Err(e) if support::retryable(&e) => continue,
             Err(e) => return Err(e),
         }
     }

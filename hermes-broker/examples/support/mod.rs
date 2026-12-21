@@ -24,6 +24,16 @@ impl Reader {
 
     /// Keep a partial frame across reads, including idle timeouts.
     pub fn read(&mut self, subscriber: &mut Subscriber<'_>) -> io::Result<Option<u64>> {
+        let result = self.read_once(subscriber);
+        if let Err(error) = &result
+            && !retryable(error)
+        {
+            subscriber.disconnect();
+        }
+        result
+    }
+
+    fn read_once(&mut self, subscriber: &mut Subscriber<'_>) -> io::Result<Option<u64>> {
         if self.used == self.buffer.len() {
             return Err(io::Error::other("frame exceeds reader capacity"));
         }
@@ -38,7 +48,7 @@ impl Reader {
         let mut ready = None;
         let mut input = &self.buffer[..self.used];
         while let Some((frame, rest)) = Frame::decode(input).map_err(invalid)? {
-            subscriber.apply(frame, self.time).map_err(invalid)?;
+            subscriber.apply(frame).map_err(invalid)?;
             if let Frame::Ready { head } = frame {
                 ready = Some(head);
             }
@@ -49,6 +59,13 @@ impl Reader {
         self.used = left;
         Ok(ready)
     }
+}
+
+pub fn retryable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+    )
 }
 
 pub fn invalid(error: impl std::fmt::Debug) -> io::Error {

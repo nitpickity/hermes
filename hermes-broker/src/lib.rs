@@ -25,6 +25,8 @@ fn buffer<T: Default + Clone>(len: usize) -> io::Result<Vec<T>> {
     Ok(buf)
 }
 
+/// Whole Unix seconds. Clamp pre-epoch readings to the earliest representable
+/// instant. The writer also rejects any regression from its current time.
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -34,7 +36,7 @@ pub fn now() -> u64 {
 
 // One nonblocking write. Only actual progress resets the idle timeout.
 fn write_chunk(
-    socket: &mut TcpStream,
+    socket: &mut impl Write,
     data: &[u8],
     budget: usize,
     progress: &mut Instant,
@@ -47,11 +49,12 @@ fn write_chunk(
     Ok(n)
 }
 
-struct Publisher {
-    socket: TcpStream,
+struct Publisher<S = TcpStream> {
+    socket: S,
     buf: Vec<u8>,
     used: usize,
     ack: Vec<u8>,
+    closing: bool,
     last: Instant,
 }
 
@@ -59,6 +62,12 @@ impl Publisher {
     fn new(socket: TcpStream, receive: usize) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
         socket.set_nodelay(true)?;
+        Self::with_io(socket, receive)
+    }
+}
+
+impl<S: Read + Write> Publisher<S> {
+    fn with_io(socket: S, receive: usize) -> io::Result<Self> {
         // Drain all replies before reading again. Each command needs at least a header.
         let mut ack = Vec::new();
         ack.try_reserve_exact(receive / HEADER)?;
@@ -67,8 +76,23 @@ impl Publisher {
             buf: buffer(receive)?,
             used: 0,
             ack,
+            closing: false,
             last: Instant::now(),
         })
+    }
+
+    // A malformed suffix terminates input. Earlier complete commands have
+    // already taken effect, so drain their replies just as for separate reads.
+    fn service(&mut self, topic: &mut Topic<'_>, frame_limit: usize, budget: usize) -> bool {
+        if !self.ack.is_empty() {
+            return keep(self.flush_ack()) && !(self.closing && self.ack.is_empty());
+        }
+        let result = self.read_commands(topic, frame_limit, budget);
+        if !self.ack.is_empty() && result.is_err() {
+            self.closing = true;
+            return true;
+        }
+        keep(result)
     }
 
     fn flush_ack(&mut self) -> io::Result<()> {
@@ -77,7 +101,12 @@ impl Publisher {
         Ok(())
     }
 
-    fn step(&mut self, topic: &mut Topic<'_>, frame_limit: usize, budget: usize) -> io::Result<()> {
+    fn read_commands(
+        &mut self,
+        topic: &mut Topic<'_>,
+        frame_limit: usize,
+        budget: usize,
+    ) -> io::Result<()> {
         let end = self.used.saturating_add(budget).min(self.buf.len());
         let n = self.socket.read(&mut self.buf[self.used..end])?;
         if n == 0 {
@@ -249,11 +278,12 @@ fn keep<T>(result: io::Result<T>) -> bool {
 }
 
 /// Serve a caller-owned topic with the same event loop and I/O defaults as the CLI.
-/// The supplied topic enforces its own storage and history limits.
+/// The caller retains the topic on shutdown and on any I/O error. Resume
+/// with new listeners and fresh connections. Unreceived replies remain unknown.
 pub fn serve(
     incoming: TcpListener,
     outgoing: TcpListener,
-    topic: Topic<'_>,
+    topic: &mut Topic<'_>,
     running: impl Fn() -> bool,
 ) -> io::Result<()> {
     broker::serve_ready(
