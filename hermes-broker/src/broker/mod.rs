@@ -84,13 +84,13 @@ impl Limits {
             .filter(|&n| n <= i32::MAX as usize)
             .ok_or_else(|| invalid("too many sockets"))?;
         // Bound all size calculations including a full rolling snapshot and ACK queues.
-        let (pool, chunk) = workers::layout(self)?;
+        let pool = workers::pool_layout(self)?;
         let mut total = 0usize;
         for (n, size) in [
-            (pool, chunk),
+            (pool.batches, pool.bytes_per_batch),
             (self.subscribers + 1, self.frame),
             (self.subscribers, HEADER),
-            (pool, 128),
+            (pool.batches, 128),
             (self.slots, size_of::<Slot>()),
             (2, self.arena),
             (2, self.ring),
@@ -138,11 +138,8 @@ pub fn run() -> io::Result<()> {
     let mut slots = buffer::<Slot>(limits.slots)?;
     let mut arena = buffer(limits.arena)?;
     let mut ring = buffer(limits.ring)?;
-    let log = Log::new(&mut slots, &mut arena, now()).map_err(|_| invalid("invalid storage"))?;
-    let tx = Fanout::new(
-        log,
-        Ring::new(&mut ring).map_err(|_| invalid("invalid ring"))?,
-    );
+    let topic = Topic::new(&mut slots, &mut arena, &mut ring, now())
+        .map_err(|_| invalid("invalid topic storage"))?;
     let incoming = TcpListener::bind(publish)?;
     let outgoing = TcpListener::bind(subscribe)?;
     let running = linux::shutdown_signals()?;
@@ -152,7 +149,7 @@ pub fn run() -> io::Result<()> {
         incoming.local_addr()?,
         outgoing.local_addr()?
     )?;
-    serve_ready(incoming, outgoing, tx, &limits, running)
+    serve_ready(incoming, outgoing, topic, &limits, running)
 }
 
 fn watch(socket: &impl AsRawFd, events: i16) -> Interest {
@@ -189,7 +186,7 @@ fn admit(listener: &TcpListener, retry: &mut Option<Instant>, mut add: impl FnMu
 pub(super) fn serve_ready(
     incoming: TcpListener,
     outgoing: TcpListener,
-    mut tx: Fanout<'_>,
+    mut topic: Topic<'_>,
     limits: &Limits,
     running: impl Fn() -> bool,
 ) -> io::Result<()> {
@@ -204,7 +201,7 @@ pub(super) fn serve_ready(
     let mut workers = workers::Workers::start(limits)?;
     let mut scratch = Vec::new();
     scratch.try_reserve_exact(limits.frame)?;
-    let mut snapshot: Option<Snapshot> = None;
+    let mut snapshot: Option<SharedSnapshot> = None;
     let mut retry: [Option<Instant>; 2] = [None, None];
     let mut draining = None;
     let mut retry_delivery = false;
@@ -226,7 +223,7 @@ pub(super) fn serve_ready(
         }
         if draining.is_none() {
             workers.reclaim(&mut clients);
-            recovery::rejoin(&mut clients, &mut snapshot, &tx);
+            recovery::rejoin(&mut clients, &mut snapshot, &topic);
         }
         set.clear();
         for (listener, failed) in [&incoming, &outgoing].into_iter().zip(retry.iter_mut()) {
@@ -244,11 +241,11 @@ pub(super) fn serve_ready(
         // new writes can overwrite pending ring bytes. Admit new sockets last.
         clients.retain_mut(|c| {
             let pending = match &c.position {
-                Position::Reset => c.has_tail(),
+                Position::Resync => c.has_tail(),
                 Position::Snapshot(offset) => snapshot.as_ref().is_some_and(|s| *offset < s.used),
-                Position::Live(reader) => match tx.pending(reader) {
+                Position::Live(reader) => match topic.pending(reader) {
                     Ok(bytes) => c.has_tail() || !bytes.is_empty(),
-                    Err(FanoutError::Lagged) => {
+                    Err(TopicError::Lagged) => {
                         if c.restart(&[], 0).is_err() {
                             return false;
                         }
@@ -257,7 +254,7 @@ pub(super) fn serve_ready(
                     Err(_) => return false,
                 },
             };
-            if !pending && !matches!(c.position, Position::Reset) {
+            if !pending && !matches!(c.position, Position::Resync) {
                 c.progress = Instant::now();
             } else if c.progress.elapsed() > Duration::from_secs(30) {
                 return false;
@@ -276,7 +273,9 @@ pub(super) fn serve_ready(
             ));
             true
         });
-        let building = snapshot.as_ref().is_some_and(|s| s.join.live().is_none());
+        let building = snapshot
+            .as_ref()
+            .is_some_and(|s| !s.subscription.is_ready());
         // Retry a full FIFO even if the publisher stops after the last batch.
         let timeout = if building {
             0
@@ -302,7 +301,7 @@ pub(super) fn serve_ready(
         if draining.is_none() && !running() {
             continue;
         }
-        match tx.advance(now()) {
+        match topic.advance(now()) {
             Ok(()) | Err(hermes_core::Error::TimeReversed) => {}
             Err(e) => return Err(io::Error::other(format!("advance failed: {e:?}"))),
         }
@@ -311,14 +310,14 @@ pub(super) fn serve_ready(
             match reads.next().map(|p| p.ready) {
                 Some(0) => true,
                 Some(WRITE) => {
-                    keep(c.write_resumable(&tx, snapshot.as_ref(), limits.budget, &mut scratch))
+                    keep(c.write_resumable(&topic, snapshot.as_ref(), limits.budget, &mut scratch))
                 }
                 // Subscribers never send bytes. Input, hangup or error ends the stream.
                 _ => false,
             }
         });
         if draining.is_none() {
-            workers.handoff(&mut clients, &tx);
+            workers.handoff(&mut clients, &topic);
         }
         let mut writes = set[boundary..].iter();
         writers.retain_mut(|w| {
@@ -328,13 +327,13 @@ pub(super) fn serve_ready(
             if !w.ack.is_empty() {
                 keep(w.flush_ack())
             } else {
-                keep(w.step(&mut tx, limits.frame, limits.budget))
+                keep(w.step(&mut topic, limits.frame, limits.budget))
             }
         });
-        retry_delivery = workers.distribute(&tx);
+        retry_delivery = workers.distribute(&topic);
         worker_timeout = workers.pump();
         if let Some(image) = &snapshot {
-            if tx.check_lag(&image.join).is_err() {
+            if topic.has_pending(&image.subscription).is_err() {
                 discard_snapshot(&mut clients, &mut snapshot);
             } else if image.created.elapsed() >= Duration::from_secs(30)
                 && !clients
@@ -362,7 +361,7 @@ pub(super) fn serve_ready(
                     return;
                 }
                 if snapshot.is_none() {
-                    match Snapshot::new(&tx) {
+                    match SharedSnapshot::new(&topic) {
                         Ok(image) => snapshot = Some(image),
                         Err(e) => {
                             let _ = writeln!(io::stderr(), "snapshot unavailable: {e}");
@@ -374,8 +373,8 @@ pub(super) fn serve_ready(
             });
         }
         if let Some(image) = &mut snapshot
-            && image.join.live().is_none()
-            && image.step(&tx).is_err()
+            && !image.subscription.is_ready()
+            && image.step(&topic).is_err()
         {
             discard_snapshot(&mut clients, &mut snapshot);
         }
@@ -487,12 +486,11 @@ mod tests {
         let mut slots = [Slot::default()];
         let mut arena = vec![0; limits.arena];
         let mut ring = vec![0; limits.ring];
-        let log = Log::new(&mut slots, &mut arena, now()).unwrap();
-        let tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
+        let topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
         std::thread::scope(|scope| {
             let (stop, rx) = mpsc::channel::<()>();
             let server = scope.spawn(move || {
-                serve_ready(incoming, outgoing, tx, &limits, || {
+                serve_ready(incoming, outgoing, topic, &limits, || {
                     matches!(rx.try_recv(), Err(TryRecvError::Empty))
                 })
             });
@@ -543,8 +541,7 @@ mod tests {
         let mut slots = [Slot::default()];
         let mut arena = [0; 2];
         let mut ring = [0; HEADER + 2];
-        let log = Log::new(&mut slots, &mut arena, now()).unwrap();
-        let tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
+        let topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
         let mut batch = Vec::new();
         for key in [b"a", b"b"] {
             let frame = Frame::Put(Entry {
@@ -567,7 +564,7 @@ mod tests {
         };
         // One turn to accept and one to read, then stop before flushing.
         let calls = std::cell::Cell::new(0);
-        serve_ready(incoming, outgoing, tx, &limits, || {
+        serve_ready(incoming, outgoing, topic, &limits, || {
             calls.set(calls.get() + 1);
             calls.get() <= 4
         })

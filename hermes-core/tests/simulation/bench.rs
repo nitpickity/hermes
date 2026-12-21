@@ -33,16 +33,16 @@ fn run_case(
         model.changes.push((key, Some((0, u64::MAX))));
     }
     // Preload affects sequence numbers but predates the ring.
-    let mut tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
+    let mut topic = Topic::from_log(log, &mut ring).unwrap();
     let mut stats = Stats::default();
-    let mut session = Session::join(&tx, &model, mode, steps, &mut stats);
+    let mut session = Session::join(&topic, &model, mode, steps, &mut stats);
     let mut random = seed;
     let horizon = UPDATES / writes;
     let mut ticks = 0;
     for tick in 1..=horizon {
         ticks = tick;
         model.now = tick as u64;
-        tx.advance(model.now).unwrap();
+        topic.advance(model.now).unwrap();
         if matches!(workload, Workload::Expiry) {
             session.view.retain(|_, pair| pair.1 > model.now);
         }
@@ -61,7 +61,7 @@ fn run_case(
                 && index % 4 == 0
                 && deadlines[slot] > model.now
             {
-                tx.remove(&key.to_be_bytes()).unwrap();
+                topic.delete(&key.to_be_bytes()).unwrap();
                 deadlines[slot] = 0;
                 model.changes.push((key, None));
                 model.bytes += DELETE_BYTES;
@@ -72,7 +72,8 @@ fn run_case(
                 } else {
                     u64::MAX
                 };
-                tx.put(&key.to_be_bytes(), &value.to_be_bytes(), deadline)
+                topic
+                    .put(&key.to_be_bytes(), &value.to_be_bytes(), deadline)
                     .unwrap();
                 deadlines[slot] = deadline;
                 model.changes.push((key, Some((value, deadline))));
@@ -80,7 +81,7 @@ fn run_case(
             }
         }
         session.transfer(
-            &tx,
+            &topic,
             &model,
             retention * PUT_BYTES,
             reads * PUT_BYTES,
@@ -105,7 +106,7 @@ fn run_case(
         recovery += 1;
         assert!(recovery <= 4 * INITIAL.div_ceil(reads) + 10);
         session.transfer(
-            &tx,
+            &topic,
             &model,
             retention * PUT_BYTES,
             reads * PUT_BYTES,

@@ -1,5 +1,5 @@
 //! Deterministic one-turn and interleaved scans. No sockets, sleeps or wall clock.
-use hermes_core::{Cursor, Fanout, FanoutError, Frame, HEADER, Log, Reader, Ring, Rolling, Slot};
+use hermes_core::{Frame, HEADER, Log, Slot, StreamValidator, Subscription, Topic, TopicError};
 use std::collections::BTreeMap;
 
 #[path = "simulation/bench.rs"]
@@ -71,19 +71,15 @@ struct Stats {
     caught_up: bool,
 }
 
-enum Delivery {
-    Joining { scan: Rolling, replay: bool },
-    Live(Reader),
-}
-
 struct Session {
     mode: Mode,
-    delivery: Delivery,
+    subscription: Subscription,
+    replaying: bool,
     position: usize,
     image: Vec<u8>,
     sent: usize,
     input: Vec<u8>,
-    cursor: Cursor,
+    validator: StreamValidator,
     view: BTreeMap<u32, Value>,
     snapshot_head: u64,
     step_budget: usize,
@@ -92,38 +88,32 @@ struct Session {
 
 impl Session {
     fn join(
-        tx: &Fanout<'_>,
+        topic: &Topic<'_>,
         model: &Model,
         mode: Mode,
         step_budget: usize,
         stats: &mut Stats,
     ) -> Self {
         let mut image = Vec::new();
-        let mut scan = tx.rolling();
-        let delivery = match mode {
-            // Control schedule. Drain the same scan before any more writes.
-            Image => {
-                let mut out = [0; PUT_BYTES];
-                while scan.live().is_none() {
-                    let n = tx.stage(&mut scan, &mut out).unwrap();
-                    stats.scanned += usize::from(scan.live().is_none());
-                    image.extend_from_slice(&out[..n]);
-                }
-                Delivery::Live(scan.live().unwrap())
+        let mut subscription = topic.subscribe();
+        // Control schedule. Drain the initial stream before any more writes.
+        if matches!(mode, Image) {
+            let mut out = [0; PUT_BYTES];
+            while !subscription.is_ready() {
+                let n = topic.read(&mut subscription, &mut out).unwrap();
+                stats.scanned += usize::from(!subscription.is_ready());
+                image.extend_from_slice(&out[..n]);
             }
-            Incremental => Delivery::Joining {
-                scan,
-                replay: false,
-            },
-        };
+        }
         Self {
             mode,
-            delivery,
+            subscription,
+            replaying: false,
             position: model.bytes,
             image,
             sent: 0,
             input: Vec::new(),
-            cursor: Cursor::default(),
+            validator: StreamValidator::default(),
             view: BTreeMap::new(),
             snapshot_head: model.head(),
             step_budget,
@@ -134,9 +124,9 @@ impl Session {
     fn receive(&mut self, model: &Model, stats: &mut Stats) {
         let mut input = self.input.as_slice();
         while let Some((frame, rest)) = Frame::decode(input).unwrap() {
-            self.cursor.accept(frame).unwrap();
+            self.validator.accept(frame).unwrap();
             match frame {
-                Frame::Reset => panic!("the core fanout never initiates transport recovery"),
+                Frame::Resync => panic!("a topic never initiates transport recovery"),
                 Frame::Ready { head } => {
                     stats.last_ready = Some(head);
                     match self.mode {
@@ -184,13 +174,13 @@ impl Session {
 
     fn transfer(
         &mut self,
-        tx: &Fanout<'_>,
+        topic: &Topic<'_>,
         model: &Model,
         ring: usize,
         budget: usize,
         stats: &mut Stats,
     ) {
-        self.collect(tx, model, ring, budget, stats);
+        self.collect(topic, model, ring, budget, stats);
         self.receive(model, stats);
         if stats.caught_up {
             assert!(self.input.is_empty());
@@ -199,25 +189,21 @@ impl Session {
         }
     }
 
-    // Both the reference map and the bounded replica consume this byte stream.
+    // Both the reference map and the bounded view consume this byte stream.
     fn collect(
         &mut self,
-        tx: &Fanout<'_>,
+        topic: &Topic<'_>,
         model: &Model,
         ring: usize,
         budget: usize,
         stats: &mut Stats,
     ) {
         // Check retention even while sending the image. Retry from an empty view.
-        let retained = match &self.delivery {
-            Delivery::Joining { scan, .. } => tx.check_lag(scan),
-            Delivery::Live(reader) => tx.pending(reader).map(|_| ()),
-        };
-        let lagged = retained == Err(FanoutError::Lagged);
+        let lagged = topic.has_pending(&self.subscription) == Err(TopicError::Lagged);
         assert_eq!(lagged, model.bytes - self.position > ring);
         if lagged {
             stats.overruns += 1;
-            *self = Self::join(tx, model, self.mode, self.step_budget, stats);
+            *self = Self::join(topic, model, self.mode, self.step_budget, stats);
         }
         let mut left = budget;
         let mut steps = self.step_budget;
@@ -230,53 +216,51 @@ impl Session {
                 left -= n;
                 continue;
             }
-            let reader = match &mut self.delivery {
-                Delivery::Live(reader) => reader,
-                Delivery::Joining { scan, replay } => {
-                    if steps == 0 {
-                        break;
-                    }
-                    steps -= 1;
-                    self.image.resize(PUT_BYTES, 0);
-                    let n = tx.stage(scan, &mut self.image).unwrap();
-                    self.image.truncate(n);
-                    self.sent = 0;
-                    if let Some(reader) = scan.live() {
-                        self.delivery = Delivery::Live(reader);
-                    } else if n == 0 {
-                        stats.seeks += 1;
-                    } else if !*replay
-                        && matches!(Frame::decode(&self.image).unwrap(),
-                    Some((Frame::Put(e), [])) if e.seq <= self.snapshot_head)
-                    {
-                        stats.scanned += 1;
-                    } else {
-                        // Replay can start with a partial frame. Every replay byte consumes retention.
-                        *replay = true;
-                        self.position += n;
-                    }
-                    continue;
+            // Charge live reads to the byte budget immediately. Earlier reads
+            // may stage a whole frame and drain it over several turns.
+            let live = self.subscription.is_ready();
+            if !live {
+                if steps == 0 {
+                    break;
                 }
-            };
-            let pending = tx.pending(reader).unwrap();
-            if pending.is_empty() {
-                break;
+                steps -= 1;
             }
-            let n = left.min(pending.len());
-            self.input.extend_from_slice(&pending[..n]);
-            tx.written(reader, n).unwrap();
-            self.position += n;
-            left -= n;
+            self.image
+                .resize(if live { left.min(PUT_BYTES) } else { PUT_BYTES }, 0);
+            let n = topic.read(&mut self.subscription, &mut self.image).unwrap();
+            self.image.truncate(n);
+            self.sent = 0;
+            if live {
+                if n == 0 {
+                    break;
+                }
+                self.position += n;
+            } else if self.subscription.is_ready() {
+                // Ready itself consumes no retention.
+                assert!(matches!(
+                    Frame::decode(&self.image),
+                    Ok(Some((Frame::Ready { .. }, [])))
+                ));
+            } else if n == 0 {
+                stats.seeks += 1;
+            } else if !self.replaying
+                && matches!(Frame::decode(&self.image).unwrap(),
+                Some((Frame::Put(e), [])) if e.seq <= self.snapshot_head)
+            {
+                stats.scanned += 1;
+            } else {
+                // Replay may start mid-chunk. Every replay byte consumes retention.
+                self.replaying = true;
+                self.position += n;
+            }
         }
         stats.bytes += budget - left;
-        stats.caught_up = match &self.delivery {
-            Delivery::Joining { .. } => false,
-            Delivery::Live(reader) => {
-                let empty = tx.pending(reader).unwrap().is_empty();
-                assert_eq!(empty, self.position == model.bytes);
-                self.sent == self.image.len() && empty
-            }
-        };
+        let idle = !topic.has_pending(&self.subscription).unwrap();
+        assert_eq!(
+            idle,
+            self.subscription.is_ready() && self.position == model.bytes
+        );
+        stats.caught_up = self.sent == self.image.len() && idle;
     }
 }
 
@@ -284,8 +268,7 @@ fn run(mode: Mode, ring_bytes: usize, trace: &[Action]) -> [Stats; 2] {
     let mut slots = [Slot::default(); KEYS];
     let mut arena = [0; KEYS * 8];
     let mut ring = vec![0; ring_bytes];
-    let log = Log::new(&mut slots, &mut arena, 0).unwrap();
-    let mut tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
+    let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
     let mut model = Model {
         check_each_view: true,
         ..Model::default()
@@ -295,13 +278,14 @@ fn run(mode: Mode, ring_bytes: usize, trace: &[Action]) -> [Stats; 2] {
     for &action in trace {
         match action {
             Put(k, v, deadline) => {
-                tx.put(&k.to_be_bytes(), &v.to_be_bytes(), deadline)
+                topic
+                    .put(&k.to_be_bytes(), &v.to_be_bytes(), deadline)
                     .unwrap();
                 model.changes.push((k, Some((v, deadline))));
                 model.bytes += PUT_BYTES;
             }
             Delete(k) => {
-                tx.remove(&k.to_be_bytes()).unwrap();
+                topic.delete(&k.to_be_bytes()).unwrap();
                 if model.at(model.head()).contains_key(&k) {
                     model.changes.push((k, None));
                     model.bytes += DELETE_BYTES;
@@ -310,7 +294,7 @@ fn run(mode: Mode, ring_bytes: usize, trace: &[Action]) -> [Stats; 2] {
                 }
             }
             Advance(now) => {
-                tx.advance(now).unwrap();
+                topic.advance(now).unwrap();
                 model.now = now;
                 for s in sessions.iter_mut().flatten() {
                     s.view.retain(|_, pair| pair.1 > now);
@@ -319,7 +303,7 @@ fn run(mode: Mode, ring_bytes: usize, trace: &[Action]) -> [Stats; 2] {
             }
             Join(i) => {
                 sessions[i] = Some(Session::join(
-                    &tx,
+                    &topic,
                     &model,
                     mode,
                     2 * KEYS + 2,
@@ -335,7 +319,7 @@ fn run(mode: Mode, ring_bytes: usize, trace: &[Action]) -> [Stats; 2] {
             }
             Transfer(i, budget) => {
                 sessions[i].as_mut().unwrap().transfer(
-                    &tx,
+                    &topic,
                     &model,
                     ring_bytes,
                     budget,
@@ -489,18 +473,17 @@ fn short_buffer_does_not_skip_entries_or_ready() {
     let mut slots = [Slot::default()];
     let mut arena = [0; 2];
     let mut ring = [0; PUT_BYTES];
-    let log = Log::new(&mut slots, &mut arena, 0).unwrap();
-    let mut tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
-    tx.put(b"k", b"v", 9).unwrap();
-    let mut join = tx.rolling();
+    let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
+    topic.put(b"k", b"v", 9).unwrap();
+    let mut join = topic.subscribe();
     let mut buf = [0; PUT_BYTES];
     for len in [HEADER + 2, HEADER] {
         assert_eq!(
-            tx.stage(&mut join, &mut buf[..len - 1]),
-            Err(FanoutError::FrameTooLarge)
+            topic.read(&mut join, &mut buf[..len - 1]),
+            Err(TopicError::FrameTooLarge)
         );
-        assert!(join.live().is_none());
-        assert_eq!(tx.stage(&mut join, &mut buf), Ok(len));
+        assert!(!join.is_ready());
+        assert_eq!(topic.read(&mut join, &mut buf), Ok(len));
     }
-    assert_eq!(tx.pending(&join.live().unwrap()), Ok(&[][..]));
+    assert_eq!(topic.pending(&join), Ok(&[][..]));
 }

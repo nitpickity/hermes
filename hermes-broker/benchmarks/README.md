@@ -263,7 +263,7 @@ four runs. The [driver](../examples/scale.rs) validated sequence, key and
 With 64 readers and one inline worker, unpaced batches of 64 over 1.5 seconds
 delivered **9,117 puts/s with poll and 9,178 with epoll**. The 0.7% difference
 was smaller than the variation between runs. In a separate unpaced trial
-with four workers, both versions sent `Reset` to all 64 readers. The driver
+with four workers, both versions sent `Resync` to all 64 readers. The driver
 requires uninterrupted delivery, so those trials yielded no throughput result.
 
 For paced traffic, the table shows the median time per publication until

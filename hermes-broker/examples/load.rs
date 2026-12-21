@@ -1,5 +1,5 @@
 use hermes_broker::{MAX_FRAME, now, serve};
-use hermes_core::{Cursor, Entry, Fanout, Frame, HEADER, Log, Ring, Slot};
+use hermes_core::{Entry, Frame, HEADER, Log, Slot, StreamValidator, Topic};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{
@@ -23,7 +23,7 @@ fn receive(
         .unwrap();
     let mut buf = vec![0; MAX_FRAME];
     let mut used = 0;
-    let mut cursor = Cursor::default();
+    let mut validator = StreamValidator::default();
     let mut latencies = Vec::new();
     let mut stage = 0;
     let mut total = 0;
@@ -36,7 +36,7 @@ fn receive(
         used += n;
         let mut input = &buf[..used];
         while let Some((frame, rest)) = Frame::decode(input).unwrap() {
-            cursor.accept(frame).unwrap();
+            validator.accept(frame).unwrap();
             match frame {
                 Frame::Ready { head } => {
                     assert_eq!(head, KEYS as u64);
@@ -97,7 +97,7 @@ fn main() {
     let arena =
         std::env::var("ARENA_BYTES").map_or((KEYS + 1000) * (SIZE + 8), |s| s.parse().unwrap());
     let mut bytes = vec![0; arena];
-    let mut ring = vec![0; 16 << 20];
+    let mut history = vec![0; 16 << 20];
     let mut log = Log::new(&mut slots, &mut bytes, now()).unwrap();
     let expiry = now() + 3600;
     for i in 0..KEYS as u64 {
@@ -117,9 +117,13 @@ fn main() {
     let running = AtomicBool::new(true);
     let epoch = Instant::now();
     thread::scope(|scope| {
-        let tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
-        let server = scope
-            .spawn(|| serve(incoming, outgoing, tx, || running.load(Ordering::Relaxed)).unwrap());
+        let topic = Topic::from_log(log, &mut history).unwrap();
+        let server = scope.spawn(|| {
+            serve(incoming, outgoing, topic, || {
+                running.load(Ordering::Relaxed)
+            })
+            .unwrap()
+        });
         let _shutdown = Shutdown(&running);
         let (ready, rx) = mpsc::channel();
         let counts = &counts;

@@ -1,6 +1,6 @@
 //! Loopback fanout throughput: readers, writes, optional target writes/s (0 = burst).
 use hermes_broker::{now, serve};
-use hermes_core::{Entry, Fanout, Frame, HEADER, Log, Ring, Slot};
+use hermes_core::{Entry, Frame, HEADER, Log, Slot, Topic};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{
@@ -114,7 +114,7 @@ fn main() -> io::Result<()> {
     let subscriber = outgoing.local_addr()?;
     let mut slots = vec![Slot::default(); KEYS];
     let mut arena = vec![0; 2 * KEYS * 16];
-    let mut ring = vec![0; 64 << 20];
+    let mut history = vec![0; 64 << 20];
     let mut log = Log::new(&mut slots, &mut arena, now()).unwrap();
     let expires_at = now() + 3600;
     let mut snapshot = Vec::with_capacity(KEYS * FRAME + HEADER);
@@ -148,11 +148,14 @@ fn main() -> io::Result<()> {
         encode(&mut live, Frame::Put(entry));
     }
 
-    let tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
+    let topic = Topic::from_log(log, &mut history).unwrap();
     let running = AtomicBool::new(true);
     thread::scope(|scope| {
-        let server =
-            scope.spawn(|| serve(incoming, outgoing, tx, || running.load(Ordering::Relaxed)));
+        let server = scope.spawn(|| {
+            serve(incoming, outgoing, topic, || {
+                running.load(Ordering::Relaxed)
+            })
+        });
         let started = Instant::now();
         let (done, progress) = mpsc::channel();
         let streams = [snapshot.as_slice(), live.as_slice()];

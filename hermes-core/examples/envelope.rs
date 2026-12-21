@@ -1,6 +1,6 @@
 //! Storage and ring measurements. Example arguments:
 //! `storage 10000 128 75 uniform` or `distribution 10 65536 0 copy`.
-use hermes_core::{Fanout, FanoutError, HEADER, Log, Ring, Slot};
+use hermes_core::{HEADER, Log, Slot, Topic, TopicError};
 use std::hint::black_box;
 use std::mem::size_of;
 use std::time::Instant;
@@ -83,7 +83,7 @@ fn storage(n: usize, size: usize, occupancy: usize, mode: &str) {
     measure("replace", if occupancy == 100 { 256 } else { 50000 }, |i| {
         let key = choose();
         if mode == "churn" {
-            log.remove(&key).unwrap().unwrap();
+            log.delete(&key).unwrap().unwrap();
         }
         let length = len(i);
         log.put(&key, &value[..length], 4000).unwrap();
@@ -101,12 +101,10 @@ fn storage(n: usize, size: usize, occupancy: usize, mode: &str) {
 }
 
 fn distribution(n: usize, size: usize, mode: &str) {
-    let log = Log::new(&mut [], &mut [], 0).unwrap();
-    let mut ring = vec![0; size * 8];
-    let mut tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
-    let mut join = tx.rolling();
-    tx.stage(&mut join, &mut [0; HEADER]).unwrap();
-    let start = join.live().unwrap();
+    let mut history = vec![0; size * 8];
+    let mut topic = Topic::new(&mut [], &mut [], &mut history, 0).unwrap();
+    let mut start = topic.subscribe();
+    topic.read(&mut start, &mut [0; HEADER]).unwrap();
     // Expired puts are transmitted but require no storage. Populate the entire
     // ring before timing and replay each batch from its immutable position.
     let value = vec![42; size - HEADER];
@@ -114,11 +112,11 @@ fn distribution(n: usize, size: usize, mode: &str) {
     let mut reader = start;
     for _ in 0..8 {
         positions.push(reader);
-        tx.put(&[], &value, 0).unwrap();
-        tx.written(&mut reader, size).unwrap();
+        topic.put(&[], &value, 0).unwrap();
+        topic.written(&mut reader, size).unwrap();
     }
     if mode == "stall" {
-        tx.put(&[], &value, 0).unwrap();
+        topic.put(&[], &value, 0).unwrap();
     }
     let mut readers = vec![start; n];
     let mut buffers = vec![vec![0u8; if mode == "cursor" { 0 } else { size }]; n];
@@ -127,7 +125,7 @@ fn distribution(n: usize, size: usize, mode: &str) {
         let mut delivered = 0;
         for (i, reader) in readers.iter_mut().enumerate() {
             if mode == "stall" && i % 10 == 0 {
-                assert_eq!(tx.pending(reader), Err(FanoutError::Lagged));
+                assert_eq!(topic.pending(reader), Err(TopicError::Lagged));
                 continue;
             }
             *reader = positions[if mode == "stall" {
@@ -135,12 +133,12 @@ fn distribution(n: usize, size: usize, mode: &str) {
             } else {
                 round % 8
             }];
-            let src = &tx.pending(reader).unwrap()[..size];
+            let src = &topic.pending(reader).unwrap()[..size];
             if mode != "cursor" {
                 buffers[i].copy_from_slice(src);
                 black_box(&buffers[i]);
             }
-            tx.written(reader, size).unwrap();
+            topic.written(reader, size).unwrap();
             black_box(reader);
             delivered += size;
         }

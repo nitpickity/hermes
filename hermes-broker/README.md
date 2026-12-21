@@ -14,14 +14,14 @@ and `--subscribe IP:PORT` to change the listeners. Port zero selects a free
 port. The broker prints both addresses on stderr.
 
 The [demo](examples/demo.rs) runs this same broker on ephemeral ports with
-one publisher and two replicas. Run `cargo run -p hermes-broker --example demo`
+one publisher and two subscribers. Run `cargo run -p hermes-broker --example demo`
 to check the full exchange. To embed the broker, `hermes_broker::serve`
-takes two bound listeners, a caller-owned `Fanout` and a shutdown predicate.
+takes two bound listeners, a caller-owned `Topic` and a shutdown predicate.
 It uses the default I/O limits. The CLI also offers startup configuration.
 
 ## Recovering without reconnecting
 
-All broker subscribers must understand Reset. There is no negotiation.
+All broker subscribers must understand Resync. There is no negotiation.
 Upgrade older readers before switching brokers. In two terminals, start
 the broker and the [example reader](examples/resync.rs).
 
@@ -31,19 +31,19 @@ cargo run --release -p hermes-broker --example resync
 ```
 
 When a live reader loses its place, the broker finishes any partially
-sent frame, sends Reset, and stages a replacement snapshot on the same TCP
-connection. Reset is tag 4 followed by 24 zero bytes. Publishers cannot
-send it. The core decoder returns `Frame::Reset`. A worker returns the socket to the writer while
+sent frame, sends Resync, and stages a replacement snapshot on the same TCP
+connection. Resync is tag 4 followed by 24 zero bytes. Publishers cannot
+send it. The core decoder returns `Frame::Resync`. A worker returns the socket to the writer while
 keeping its connection slot. Recovery never clears the source log.
 
 For example, if the client last saw sequence 101 and missed a deletion,
 a recovery might look like this.
 
 ```text
-Put(101) → Reset → Put(97) → Put(105) → Ready(106) → Put(107)
+Put(101) → Resync → Put(97) → Put(105) → Ready(106) → Put(107)
 ```
 
-At Reset, start an empty private map. Keep using the same core cursor so
+At Resync, start an empty private map. Keep using the same stream validator so
 it can reject a replacement head below the last live sequence. Continue
 expiring keys in the previous visible map. It may be stale until Ready.
 At Ready, replace the whole visible map, including removal of any keys
@@ -54,7 +54,7 @@ Readers can share a snapshot captured after their loss. A reader may wait
 for older snapshot users to finish first. A second loss within 30 seconds,
 overrun during snapshot delivery, allocation failure, stalled output or
 a socket error can still require reconnecting. Allow one frame of scratch
-space on the writer and up to one unsent frame suffix plus a Reset header
+space on the writer and up to one unsent frame suffix plus a Resync header
 per recovering socket. Recovery adds frame parsing and copying on the host.
 
 ## Outbound workers
@@ -115,7 +115,7 @@ only while bytes are pending. A turn performs the following work.
 A publisher with outstanding replies waits for them to drain before another
 read. Publishers time out after 60 seconds without progress. A subscriber
 that stalls for 30 seconds with pending data must
-reconnect and rebuild from an empty replica. A completed snapshot may be
+reconnect and rebuild from an empty view. A completed snapshot may be
 reused while its continuation is retained, so a reconnect can see an earlier
 Ready followed by live updates.
 

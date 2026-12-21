@@ -24,7 +24,7 @@ fn head(&self) -> u64;
 fn len(&self) -> usize;
 fn get(&self, key: &[u8]) -> Option<Entry<'_>>;
 fn put(&mut self, key: &[u8], value: &[u8], expires_at: u64) -> Result<u64, Error>;
-fn remove(&mut self, key: &[u8]) -> Result<Option<u64>, Error>;
+fn delete(&mut self, key: &[u8]) -> Result<Option<u64>, Error>;
 fn advance(&mut self, now: u64) -> Result<(), Error>;
 fn iter(&self) -> impl Iterator<Item = Entry<'_>>;
 fn since(&self, after: u64) -> impl Iterator<Item = Entry<'_>>;
@@ -35,7 +35,7 @@ fn since(&self, after: u64) -> impl Iterator<Item = Entry<'_>>;
   If `expires_at <= now`, the publication still consumes a sequence but leaves
   the key absent, even if the previous value had a later deadline. It needs no
   storage capacity.
-- `remove` deletes a present key and returns `Some(next_sequence)`. Removing
+- `delete` deletes a present key and returns `Some(next_sequence)`. Removing
   an absent key returns `None` without advancing the sequence.
 - `advance` rejects earlier times with `TimeReversed`. Equal time is a no-op.
   Advancing past any number of deadlines removes all entries due at or before
@@ -66,7 +66,7 @@ Metadata is budgeted separately. Check the **resulting** state, crediting the
 old entry before charging its replacement. Exact fits succeed. Fragmentation
 must not cause failure, even if satisfying a write requires moving bytes.
 
-For `put` and `remove`, check failures in this order:
+For `put` and `delete`, check failures in this order:
 
 1. `SequenceExhausted` if a required sequence would exceed `u64::MAX`.
 2. `KeysFull` if the resulting key count exceeds its limit.

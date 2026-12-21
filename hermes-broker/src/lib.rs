@@ -4,7 +4,7 @@
 mod broker;
 pub use broker::run;
 
-use hermes_core::{Fanout, FanoutError, Frame, HEADER, Log, Reader, Ring, Rolling, Slot};
+use hermes_core::{Frame, HEADER, Slot, Subscription, Topic, TopicError};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
@@ -32,6 +32,21 @@ pub fn now() -> u64 {
         .as_secs()
 }
 
+// One nonblocking write. Only actual progress resets the idle timeout.
+fn write_chunk(
+    socket: &mut TcpStream,
+    data: &[u8],
+    budget: usize,
+    progress: &mut Instant,
+) -> io::Result<usize> {
+    let n = socket.write(&data[..data.len().min(budget)])?;
+    if n == 0 {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    *progress = Instant::now();
+    Ok(n)
+}
+
 struct Publisher {
     socket: TcpStream,
     buf: Vec<u8>,
@@ -57,16 +72,12 @@ impl Publisher {
     }
 
     fn flush_ack(&mut self) -> io::Result<()> {
-        let n = self.socket.write(&self.ack)?;
-        if n == 0 {
-            return Err(io::ErrorKind::WriteZero.into());
-        }
+        let n = write_chunk(&mut self.socket, &self.ack, self.ack.len(), &mut self.last)?;
         self.ack.drain(..n);
-        self.last = Instant::now();
         Ok(())
     }
 
-    fn step(&mut self, tx: &mut Fanout<'_>, frame_limit: usize, budget: usize) -> io::Result<()> {
+    fn step(&mut self, topic: &mut Topic<'_>, frame_limit: usize, budget: usize) -> io::Result<()> {
         let end = self.used.saturating_add(budget).min(self.buf.len());
         let n = self.socket.read(&mut self.buf[self.used..end])?;
         if n == 0 {
@@ -82,8 +93,8 @@ impl Publisher {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let result = match frame {
-                Frame::Put(e) if e.seq == 0 => tx.put(e.key, e.value, e.expires_at),
-                Frame::Delete { seq: 0, key } => tx.remove(key),
+                Frame::Put(e) if e.seq == 0 => topic.put(e.key, e.value, e.expires_at),
+                Frame::Delete { seq: 0, key } => topic.delete(key),
                 _ => return Err(io::ErrorKind::InvalidData.into()),
             };
             self.ack.push(u8::from(result.is_err()));
@@ -101,8 +112,8 @@ impl Publisher {
 
 /// One growing prefix shared by all joining sockets. Only initialized,
 /// staged bytes below `used` may be sent.
-struct Snapshot {
-    join: Rolling,
+struct SharedSnapshot {
+    subscription: Subscription,
     bytes: Vec<u8>,
     limit: usize,
     used: usize,
@@ -114,9 +125,9 @@ thread_local! {
     static FAIL_RESERVATION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-impl Snapshot {
-    fn new(tx: &Fanout<'_>) -> io::Result<Self> {
-        let limit = tx.snapshot_bound().ok_or(io::ErrorKind::OutOfMemory)?;
+impl SharedSnapshot {
+    fn new(topic: &Topic<'_>) -> io::Result<Self> {
+        let limit = topic.ready_bound().ok_or(io::ErrorKind::OutOfMemory)?;
         let mut bytes = Vec::new();
         #[cfg(test)]
         FAIL_RESERVATION.with(|remaining| -> io::Result<()> {
@@ -130,7 +141,7 @@ impl Snapshot {
         })?;
         bytes.try_reserve_exact(limit)?;
         Ok(Self {
-            join: tx.rolling(),
+            subscription: topic.subscribe(),
             bytes,
             limit,
             used: 0,
@@ -138,20 +149,20 @@ impl Snapshot {
         })
     }
 
-    fn step(&mut self, tx: &Fanout<'_>) -> Result<(), FanoutError> {
+    fn step(&mut self, topic: &Topic<'_>) -> Result<(), TopicError> {
         let start = self.used;
         let end = start.saturating_add(SNAPSHOT_CHUNK).min(self.limit);
         if self.bytes.len() < end {
             self.bytes.resize(end, 0);
         }
         for _ in 0..SCAN_STEPS {
-            match tx.stage(&mut self.join, &mut self.bytes[self.used..]) {
+            match topic.read(&mut self.subscription, &mut self.bytes[self.used..]) {
                 Ok(n) => self.used += n,
                 // The next whole entry needs a fresh chunk. The scan hasn't advanced.
-                Err(FanoutError::FrameTooLarge) if self.used > start => break,
+                Err(TopicError::FrameTooLarge) if self.used > start => break,
                 // Preloaded entries can exceed the TCP frame limit. Grow by one
                 // chunk and retry the same entry on the next turn.
-                Err(FanoutError::FrameTooLarge) if self.bytes.len() < self.limit => {
+                Err(TopicError::FrameTooLarge) if self.bytes.len() < self.limit => {
                     let end = self
                         .bytes
                         .len()
@@ -162,7 +173,7 @@ impl Snapshot {
                 }
                 Err(err) => return Err(err),
             }
-            if self.join.live().is_some() || self.used == self.bytes.len() {
+            if self.subscription.is_ready() || self.used == self.bytes.len() {
                 break;
             }
         }
@@ -171,9 +182,9 @@ impl Snapshot {
 }
 
 enum Position {
-    Reset,
+    Resync,
     Snapshot(usize),
-    Live(Reader),
+    Live(Subscription),
 }
 
 struct Subscriber {
@@ -192,7 +203,11 @@ impl Subscriber {
             recovery: broker::Recovery::default(),
         }
     }
-    fn write_snapshot(&mut self, snapshot: Option<&Snapshot>, budget: usize) -> io::Result<()> {
+    fn write_snapshot(
+        &mut self,
+        snapshot: Option<&SharedSnapshot>,
+        budget: usize,
+    ) -> io::Result<()> {
         let Position::Snapshot(offset) = &mut self.position else {
             return Err(io::ErrorKind::InvalidData.into());
         };
@@ -204,24 +219,21 @@ impl Subscriber {
         if data.is_empty() {
             return Ok(());
         }
-        let n = self
-            .socket
-            .write(&data[..SNAPSHOT_CHUNK.min(budget).min(data.len())])?;
-        if n == 0 {
-            return Err(io::ErrorKind::WriteZero.into());
-        }
-        self.progress = Instant::now();
+        let n = write_chunk(
+            &mut self.socket,
+            data,
+            SNAPSHOT_CHUNK.min(budget),
+            &mut self.progress,
+        )?;
         *offset += n;
-        if n == data.len()
-            && let Some(reader) = image.join.live()
-        {
-            self.position = Position::Live(reader);
+        if n == data.len() && image.subscription.is_ready() {
+            self.position = Position::Live(image.subscription);
         }
         Ok(())
     }
 }
 
-fn discard_snapshot(clients: &mut Vec<Subscriber>, snapshot: &mut Option<Snapshot>) {
+fn discard_snapshot(clients: &mut Vec<Subscriber>, snapshot: &mut Option<SharedSnapshot>) {
     clients.retain(|c| !matches!(c.position, Position::Snapshot(_)));
     *snapshot = None;
 }
@@ -237,14 +249,20 @@ fn keep<T>(result: io::Result<T>) -> bool {
 }
 
 /// Serve a caller-owned topic with the same event loop and I/O defaults as the CLI.
-/// The supplied log and ring enforce their own storage limits.
+/// The supplied topic enforces its own storage and history limits.
 pub fn serve(
     incoming: TcpListener,
     outgoing: TcpListener,
-    tx: Fanout<'_>,
+    topic: Topic<'_>,
     running: impl Fn() -> bool,
 ) -> io::Result<()> {
-    broker::serve_ready(incoming, outgoing, tx, &broker::Limits::default(), running)
+    broker::serve_ready(
+        incoming,
+        outgoing,
+        topic,
+        &broker::Limits::default(),
+        running,
+    )
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 use super::*;
 use hermes_core::Entry;
+use hermes_core::Log;
 use std::net::SocketAddr;
 
 fn connect(addr: SocketAddr) -> TcpStream {
@@ -27,12 +28,11 @@ fn invalid_publishers_leave_acknowledged_data_intact() {
     let mut slots = [Slot::default()];
     let mut arena = [0; 2];
     let mut ring = [0; HEADER + 2];
-    let log = Log::new(&mut slots, &mut arena, now()).unwrap();
-    let tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
+    let topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
     std::thread::scope(|scope| {
         let (stop, running) = mpsc::channel::<()>();
         let server = scope.spawn(move || {
-            serve(publishers, subscribers, tx, || {
+            serve(publishers, subscribers, topic, || {
                 matches!(running.try_recv(), Err(TryRecvError::Empty))
             })
         });
@@ -55,12 +55,12 @@ fn invalid_publishers_leave_acknowledged_data_intact() {
         delete.encode(&mut header).unwrap();
         let mut ready = [0; HEADER];
         Frame::Ready { head: 0 }.encode(&mut ready).unwrap();
-        let mut reset = [0; HEADER];
-        Frame::Reset.encode(&mut reset).unwrap();
+        let mut resync = [0; HEADER];
+        Frame::Resync.encode(&mut resync).unwrap();
         for (bad, truncated) in [
             (&[0; HEADER][..], false),
             (&ready[..], false),
-            (&reset[..], false),
+            (&resync[..], false),
             (&header[..HEADER - 1], true),
             (&header[..], true),
         ] {
@@ -104,8 +104,8 @@ fn shared_snapshot_exact_fit_includes_a_full_ring_before_ready() {
     for i in 0..SCAN_STEPS as u32 {
         log.put(&i.to_be_bytes(), b"", 9).unwrap();
     }
-    let mut tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
-    let mut image = Snapshot::new(&tx).unwrap();
+    let mut topic = Topic::from_log(log, &mut ring).unwrap();
+    let mut image = SharedSnapshot::new(&topic).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let join = || {
         let client = connect(listener.local_addr().unwrap());
@@ -113,23 +113,23 @@ fn shared_snapshot_exact_fit_includes_a_full_ring_before_ready() {
         (Subscriber::new(socket, Position::Snapshot(0)), client)
     };
     let (mut early, mut first) = join();
-    image.step(&tx).unwrap();
-    assert!(image.join.live().is_none());
+    image.step(&topic).unwrap();
+    assert!(!image.subscription.is_ready());
     assert_eq!(image.used, SCAN_STEPS * (HEADER + 4));
     early.write_snapshot(Some(&image), SNAPSHOT_CHUNK).unwrap();
     assert!(matches!(early.position, Position::Snapshot(n) if n == image.used));
 
     let (mut late, mut second) = join();
-    tx.remove(&0u32.to_be_bytes()).unwrap();
-    image.step(&tx).unwrap();
+    topic.delete(&0u32.to_be_bytes()).unwrap();
+    image.step(&topic).unwrap();
     assert_eq!(image.used, image.limit);
-    assert!(image.join.live().is_some());
-    tx.remove(&1u32.to_be_bytes()).unwrap();
+    assert!(image.subscription.is_ready());
+    topic.delete(&1u32.to_be_bytes()).unwrap();
     for (peer, client) in [(&mut early, &mut first), (&mut late, &mut second)] {
         peer.write_snapshot(Some(&image), SNAPSHOT_CHUNK).unwrap();
         assert!(matches!(peer.position, Position::Live(_)));
         peer.write_resumable(
-            &tx,
+            &topic,
             None,
             SNAPSHOT_CHUNK,
             &mut Vec::with_capacity(HEADER + 4),
@@ -138,11 +138,11 @@ fn shared_snapshot_exact_fit_includes_a_full_ring_before_ready() {
         let mut wire = vec![0; image.used + HEADER + 4];
         client.read_exact(&mut wire).unwrap();
         let mut input = wire.as_slice();
-        let mut cursor = hermes_core::Cursor::default();
+        let mut validator = hermes_core::StreamValidator::default();
         for seq in 1..=SCAN_STEPS as u64 {
             let (frame, rest) = Frame::decode(input).unwrap().unwrap();
             assert!(matches!(frame, Frame::Put(e) if e.seq == seq));
-            cursor.accept(frame).unwrap();
+            validator.accept(frame).unwrap();
             input = rest;
         }
         let head = SCAN_STEPS as u64 + 1;
@@ -159,7 +159,7 @@ fn shared_snapshot_exact_fit_includes_a_full_ring_before_ready() {
         ] {
             let (frame, rest) = Frame::decode(input).unwrap().unwrap();
             assert_eq!(frame, expected);
-            cursor.accept(frame).unwrap();
+            validator.accept(frame).unwrap();
             input = rest;
         }
         assert!(input.is_empty());
@@ -174,11 +174,11 @@ fn oversized_preloaded_entry_retries_without_skipping() {
     let mut log = Log::new(&mut slots, &mut arena, 0).unwrap();
     let value = vec![42; SNAPSHOT_CHUNK];
     log.put(b"a", &value, 9).unwrap();
-    let tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
-    let mut image = Snapshot::new(&tx).unwrap();
-    image.step(&tx).unwrap();
+    let topic = Topic::from_log(log, &mut ring).unwrap();
+    let mut image = SharedSnapshot::new(&topic).unwrap();
+    image.step(&topic).unwrap();
     assert_eq!(image.used, 0);
-    image.step(&tx).unwrap();
+    image.step(&topic).unwrap();
     let (frame, ready) = Frame::decode(&image.bytes[..image.used]).unwrap().unwrap();
     assert!(matches!(frame, Frame::Put(e) if e.value == value));
     assert_eq!(
@@ -198,8 +198,7 @@ fn failed_snapshot_reservation_only_rejects_the_new_join() {
         let mut slots = [Slot::default(); 3];
         let mut arena = [0; 6];
         let mut ring = [0; HEADER + 2];
-        let log = Log::new(&mut slots, &mut arena, now()).unwrap();
-        let tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
+        let topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
         std::thread::scope(|scope| {
             let (stop, rx) = mpsc::channel::<()>();
             let server = scope.spawn(move || {
@@ -208,7 +207,7 @@ fn failed_snapshot_reservation_only_rejects_the_new_join() {
                 broker::serve_ready(
                     publishers,
                     subscribers,
-                    tx,
+                    topic,
                     &broker::Limits::test_workers(workers),
                     running,
                 )

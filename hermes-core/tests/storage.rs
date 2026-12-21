@@ -59,7 +59,7 @@ fn churn_matches_a_map_sorted_by_last_write() {
                     head += 1;
                     head
                 });
-                assert_eq!(log.remove(key), Ok(removed));
+                assert_eq!(log.delete(key), Ok(removed));
             }
             _ => {
                 let value = &b"payload"[..draw(8) as usize];

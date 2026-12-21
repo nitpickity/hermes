@@ -1,5 +1,5 @@
 use hermes_broker::{now, serve};
-use hermes_core::{Entry, Fanout, Frame, HEADER, Log, Ring, Slot};
+use hermes_core::{Entry, Frame, HEADER, Log, Slot, Topic};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
@@ -21,12 +21,11 @@ fn reconnect_after_rotation_preserves_existing_readers() {
     let mut slots = [Slot::default()];
     let mut arena = [0; 4];
     let mut ring = [0; HEADER + 2];
-    let log = Log::new(&mut slots, &mut arena, now()).unwrap();
-    let tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
+    let topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
     std::thread::scope(|scope| {
         let (stop, rx) = std::sync::mpsc::channel::<()>();
         scope.spawn(move || {
-            serve(publishers, subscribers, tx, || {
+            serve(publishers, subscribers, topic, || {
                 rx.try_recv()
                     .is_err_and(|e| e == std::sync::mpsc::TryRecvError::Empty)
             })
@@ -102,7 +101,7 @@ fn stalled_socket_does_not_hold_up_a_shared_join_or_live_delivery() {
     for key in 0..KEYS as u32 {
         log.put(&key.to_be_bytes(), &value, u64::MAX).unwrap();
     }
-    let tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
+    let topic = Topic::from_log(log, &mut ring).unwrap();
     let read_snapshot = |client: &mut TcpStream| {
         let mut buf = vec![0; hermes_broker::MAX_FRAME];
         for key in 0..KEYS as u32 {
@@ -119,7 +118,7 @@ fn stalled_socket_does_not_hold_up_a_shared_join_or_live_delivery() {
     std::thread::scope(|scope| {
         let (stop, running) = std::sync::mpsc::channel::<()>();
         let server = scope.spawn(move || {
-            serve(publishers, subscribers, tx, || {
+            serve(publishers, subscribers, topic, || {
                 matches!(
                     running.try_recv(),
                     Err(std::sync::mpsc::TryRecvError::Empty)

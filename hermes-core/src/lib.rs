@@ -1,15 +1,14 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Bounded, in-memory state and Sans-I/O replication.
-//! Use [`Log`] on its own or give it to [`Fanout`] to serve readers.
+//! Bounded, in-memory state and Sans-I/O pub/sub.
+//! Use [`Log`] for standalone storage or [`Topic`] to serve snapshots and live updates.
 
-mod fanout;
 mod log;
 mod ring;
+mod topic;
 mod wire;
 
-pub use fanout::{Fanout, FanoutError, Rolling};
 pub use log::{Entry, Error, Log, Slot};
-pub use ring::{Reader, Ring};
-pub use wire::{Cursor, Frame, HEADER, WireError};
+pub use topic::{Subscription, Topic, TopicError};
+pub use wire::{Frame, HEADER, StreamValidator, WireError};

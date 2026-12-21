@@ -21,14 +21,17 @@ fn boundary(bytes: &[u8], sent: usize) -> io::Result<usize> {
     Ok(through)
 }
 
-fn advance(tx: &Fanout<'_>, reader: &mut Reader, mut n: usize) -> io::Result<()> {
+fn advance(topic: &Topic<'_>, reader: &mut Subscription, mut n: usize) -> io::Result<()> {
     while n > 0 {
-        let part = tx.pending(reader).map_err(|_| io::ErrorKind::InvalidData)?;
+        let part = topic
+            .pending(reader)
+            .map_err(|_| io::ErrorKind::InvalidData)?;
         let step = n.min(part.len());
         if step == 0 {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        tx.written(reader, step)
+        topic
+            .written(reader, step)
             .map_err(|_| io::ErrorKind::InvalidData)?;
         n -= step;
     }
@@ -37,17 +40,24 @@ fn advance(tx: &Fanout<'_>, reader: &mut Reader, mut n: usize) -> io::Result<()>
 
 // The scratch buffer fits the largest frame. Copy through ring wrap, but
 // leave an incomplete final frame for the next chunk.
-pub(super) fn stage(tx: &Fanout<'_>, reader: &mut Reader, out: &mut Vec<u8>) -> io::Result<()> {
+pub(super) fn stage(
+    topic: &Topic<'_>,
+    reader: &mut Subscription,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
     out.clear();
     let mut pos = *reader;
     while out.len() < out.capacity() {
-        let bytes = tx.pending(&pos).map_err(|_| io::ErrorKind::InvalidData)?;
+        let bytes = topic
+            .pending(&pos)
+            .map_err(|_| io::ErrorKind::InvalidData)?;
         if bytes.is_empty() {
             break;
         }
         let n = bytes.len().min(out.capacity() - out.len());
         out.extend_from_slice(&bytes[..n]);
-        tx.written(&mut pos, n)
+        topic
+            .written(&mut pos, n)
             .map_err(|_| io::ErrorKind::InvalidData)?;
     }
     let mut input = &out[..];
@@ -59,7 +69,7 @@ pub(super) fn stage(tx: &Fanout<'_>, reader: &mut Reader, out: &mut Vec<u8>) -> 
         return Err(io::ErrorKind::InvalidData.into());
     }
     out.truncate(complete);
-    advance(tx, reader, complete)
+    advance(topic, reader, complete)
 }
 
 impl Subscriber {
@@ -82,31 +92,26 @@ impl Subscriber {
             .try_reserve_exact(tail.len() + HEADER)?;
         self.recovery.pending.extend_from_slice(tail);
         let mut header = [0; HEADER];
-        Frame::Reset
+        Frame::Resync
             .encode(&mut header)
             .map_err(|_| io::ErrorKind::InvalidData)?;
         self.recovery.pending.extend_from_slice(&header);
         self.recovery.last = Some(Instant::now());
-        self.position = Position::Reset;
+        self.position = Position::Resync;
         Ok(())
     }
 
     pub(crate) fn write_resumable(
         &mut self,
-        tx: &Fanout<'_>,
-        image: Option<&Snapshot>,
+        topic: &Topic<'_>,
+        image: Option<&SharedSnapshot>,
         budget: usize,
         scratch: &mut Vec<u8>,
     ) -> io::Result<()> {
         if self.has_tail() {
             let r = &mut self.recovery;
             let rest = &r.pending[r.sent..];
-            let n = self.socket.write(&rest[..rest.len().min(budget)])?;
-            if n == 0 {
-                return Err(io::ErrorKind::WriteZero.into());
-            }
-            r.sent += n;
-            self.progress = Instant::now();
+            r.sent += write_chunk(&mut self.socket, rest, budget, &mut self.progress)?;
             if r.sent == r.pending.len() {
                 r.pending.clear();
                 r.sent = 0;
@@ -117,12 +122,8 @@ impl Subscriber {
             return self.write_snapshot(image, budget);
         };
         let mut end = *reader;
-        stage(tx, &mut end, scratch)?;
-        let n = self.socket.write(&scratch[..budget.min(scratch.len())])?;
-        if n == 0 {
-            return Err(io::ErrorKind::WriteZero.into());
-        }
-        self.progress = Instant::now();
+        stage(topic, &mut end, scratch)?;
+        let n = write_chunk(&mut self.socket, scratch, budget, &mut self.progress)?;
         if n == scratch.len() {
             *reader = end;
             return Ok(());
@@ -132,18 +133,18 @@ impl Subscriber {
         self.recovery
             .pending
             .extend_from_slice(&scratch[n..through]);
-        advance(tx, reader, through)
+        advance(topic, reader, through)
     }
 }
 
 // Don't replay an old Ready from the join cache over a newer visible map.
-// Readers that finished Reset together share a newly captured snapshot.
+// Readers that finished Resync together share a newly captured snapshot.
 pub(super) fn rejoin(
     clients: &mut Vec<Subscriber>,
-    snapshot: &mut Option<Snapshot>,
-    tx: &Fanout<'_>,
+    snapshot: &mut Option<SharedSnapshot>,
+    topic: &Topic<'_>,
 ) {
-    let waiting = |c: &Subscriber| matches!(c.position, Position::Reset) && !c.has_tail();
+    let waiting = |c: &Subscriber| matches!(c.position, Position::Resync) && !c.has_tail();
     if !clients.iter().any(waiting) {
         return;
     }
@@ -151,7 +152,7 @@ pub(super) fn rejoin(
         .iter()
         .any(|c| matches!(c.position, Position::Snapshot(_)));
     let eligible =
-        |c: &Subscriber, image: &Snapshot| c.recovery.last.is_some_and(|t| t < image.created);
+        |c: &Subscriber, image: &SharedSnapshot| c.recovery.last.is_some_and(|t| t < image.created);
     let fresh = !active
         && clients
             .iter()
@@ -159,7 +160,7 @@ pub(super) fn rejoin(
     if fresh {
         // Release the cached buffer before reserving another snapshot.
         *snapshot = None;
-        match Snapshot::new(tx) {
+        match SharedSnapshot::new(topic) {
             Ok(image) => *snapshot = Some(image),
             Err(_) => {
                 clients.retain(|c| !waiting(c));
@@ -220,27 +221,24 @@ mod tests {
             let mut slots = [Slot::default(); 3];
             let mut arena = [0; 6];
             let mut ring = [0; HEADER + 2];
-            let tx = Fanout::new(
-                Log::new(&mut slots, &mut arena, now()).unwrap(),
-                Ring::new(&mut ring).unwrap(),
-            );
+            let topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
             std::thread::scope(|scope| {
                 let (stop, rx) = mpsc::channel::<()>();
                 let server = scope.spawn(move || {
-                    serve_ready(incoming, outgoing, tx, &limits, || {
+                    serve_ready(incoming, outgoing, topic, &limits, || {
                         matches!(rx.try_recv(), Err(TryRecvError::Empty))
                     })
                 });
-                let mut replica_slots = [Slot::default(); 6];
+                let mut subscriber_slots = [Slot::default(); 6];
                 let mut bytes = [0; 12];
-                let mut replica =
-                    hermes_client::Replica::new(&mut replica_slots, &mut bytes, 0).unwrap();
-                let mut receive = |replica: &mut hermes_client::Replica<'_>,
+                let mut subscriber =
+                    hermes_client::Subscriber::new(&mut subscriber_slots, &mut bytes, 0).unwrap();
+                let mut receive = |subscriber: &mut hermes_client::Subscriber<'_>,
                                    expected: Frame<'_>| {
                     read(&mut reader, expected);
-                    replica.apply(expected, 0).unwrap();
+                    subscriber.apply(expected, 0).unwrap();
                 };
-                receive(&mut replica, Frame::Ready { head: 0 });
+                receive(&mut subscriber, Frame::Ready { head: 0 });
                 let mut publish = |frames: &[Frame<'_>]| {
                     let bytes: Vec<_> = frames.iter().flat_map(|f| wire(*f)).collect();
                     writer.write_all(&bytes).unwrap();
@@ -249,19 +247,19 @@ mod tests {
                     assert_eq!(acks, vec![0; frames.len()]);
                 };
                 publish(&[put(0, b"a")]);
-                receive(&mut replica, put(1, b"a"));
+                receive(&mut subscriber, put(1, b"a"));
                 // Two frames in one read exceed retention. The old key
                 // disappears during the gap and must not survive rebuilding.
                 publish(&[Frame::Delete { seq: 0, key: b"a" }, put(0, b"b")]);
-                receive(&mut replica, Frame::Reset);
-                receive(&mut replica, put(3, b"b"));
-                assert_eq!(replica.get(b"a"), Some(&b"v"[..]));
-                assert_eq!(replica.get(b"b"), None);
-                receive(&mut replica, Frame::Ready { head: 3 });
-                assert_eq!(replica.get(b"a"), None);
-                assert_eq!(replica.get(b"b"), Some(&b"v"[..]));
+                receive(&mut subscriber, Frame::Resync);
+                receive(&mut subscriber, put(3, b"b"));
+                assert_eq!(subscriber.get(b"a"), Some(&b"v"[..]));
+                assert_eq!(subscriber.get(b"b"), None);
+                receive(&mut subscriber, Frame::Ready { head: 3 });
+                assert_eq!(subscriber.get(b"a"), None);
+                assert_eq!(subscriber.get(b"b"), Some(&b"v"[..]));
                 publish(&[put(0, b"c")]);
-                receive(&mut replica, put(4, b"c"));
+                receive(&mut subscriber, put(4, b"c"));
                 // A second immediate overrun cannot spin on snapshot builds.
                 publish(&[put(0, b"a"), put(0, b"b")]);
                 assert_eq!(reader.read(&mut [0]).unwrap(), 0);
@@ -272,17 +270,14 @@ mod tests {
     }
 
     #[test]
-    fn inline_finishes_partial_frame_before_reset_even_after_ring_wrap() {
+    fn inline_finishes_partial_frame_before_resync_even_after_ring_wrap() {
         let mut slots = [Slot::default()];
         let mut arena = [0; 2];
         let mut ring = [0; HEADER + 3];
-        let mut tx = Fanout::new(
-            Log::new(&mut slots, &mut arena, 0).unwrap(),
-            Ring::new(&mut ring).unwrap(),
-        );
-        tx.put(b"k", b"v", u64::MAX).unwrap();
-        let mut image = Snapshot::new(&tx).unwrap();
-        image.step(&tx).unwrap();
+        let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
+        topic.put(b"k", b"v", u64::MAX).unwrap();
+        let mut image = SharedSnapshot::new(&topic).unwrap();
+        image.step(&topic).unwrap();
         let mut cache = Some(image);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -291,25 +286,25 @@ mod tests {
             .unwrap();
         let mut c = Subscriber::new(
             listener.accept().unwrap().0,
-            Position::Live(cache.as_ref().unwrap().join.live().unwrap()),
+            Position::Live(cache.as_ref().unwrap().subscription),
         );
-        tx.put(b"k", b"v", u64::MAX).unwrap();
+        topic.put(b"k", b"v", u64::MAX).unwrap();
         let mut scratch = Vec::with_capacity(HEADER + 2);
-        c.write_resumable(&tx, None, 3, &mut scratch).unwrap();
-        c.write_resumable(&tx, None, 3, &mut scratch).unwrap();
-        tx.put(b"k", b"v", u64::MAX).unwrap();
-        tx.put(b"k", b"v", u64::MAX).unwrap();
+        c.write_resumable(&topic, None, 3, &mut scratch).unwrap();
+        c.write_resumable(&topic, None, 3, &mut scratch).unwrap();
+        topic.put(b"k", b"v", u64::MAX).unwrap();
+        topic.put(b"k", b"v", u64::MAX).unwrap();
         c.restart(&[], 0).unwrap();
         while c.has_tail() {
-            c.write_resumable(&tx, None, 3, &mut scratch).unwrap();
+            c.write_resumable(&topic, None, 3, &mut scratch).unwrap();
         }
         read(&mut reader, put(2, b"k"));
-        read(&mut reader, Frame::Reset);
+        read(&mut reader, Frame::Resync);
         let mut clients = vec![c];
-        rejoin(&mut clients, &mut cache, &tx);
-        cache.as_mut().unwrap().step(&tx).unwrap();
+        rejoin(&mut clients, &mut cache, &topic);
+        cache.as_mut().unwrap().step(&topic).unwrap();
         clients[0]
-            .write_resumable(&tx, cache.as_ref(), 128, &mut scratch)
+            .write_resumable(&topic, cache.as_ref(), 128, &mut scratch)
             .unwrap();
         read(&mut reader, put(4, b"k"));
         read(&mut reader, Frame::Ready { head: 4 });

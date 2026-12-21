@@ -1,4 +1,4 @@
-use hermes_core::{Cursor, Fanout, Frame, HEADER, Reader};
+use hermes_core::{Frame, HEADER, StreamValidator, Subscription, Topic};
 
 pub(super) const KIB: usize = 1024;
 pub(super) const KEYS: usize = 32_768;
@@ -46,15 +46,15 @@ pub(super) fn schedule(mut seed: u64, range: usize) -> Vec<Put> {
 // Verify delivered frames outside the writer timer, including partial replay.
 pub(super) fn receive(
     input: &mut Vec<u8>,
-    cursor: &mut Cursor,
-    replica: &mut [usize],
+    validator: &mut StreamValidator,
+    view: &mut [usize],
     puts: &[Put],
     value: &[u8],
 ) -> bool {
     let mut ready = false;
     let mut rest = input.as_slice();
     while let Some((frame, suffix)) = Frame::decode(rest).unwrap() {
-        cursor.accept(frame).unwrap();
+        validator.accept(frame).unwrap();
         if let Frame::Put(entry) = frame {
             let seq = entry.seq as usize;
             let put = &puts[seq - 1];
@@ -63,7 +63,7 @@ pub(super) fn receive(
             assert_eq!(entry.value[..8], entry.seq.to_le_bytes());
             assert!(entry.value[8..] == value[8..put.size]);
             assert_eq!(entry.expires_at, u64::MAX);
-            replica[put.key] = seq;
+            view[put.key] = seq;
         } else {
             let Frame::Ready { head } = frame else {
                 panic!("unexpected delete")
@@ -72,7 +72,7 @@ pub(super) fn receive(
             for (index, put) in puts[..head as usize].iter().enumerate() {
                 expected[put.key] = index + 1;
             }
-            assert!(replica == expected);
+            assert!(view == expected);
             ready = true;
         }
         rest = suffix;
@@ -82,13 +82,13 @@ pub(super) fn receive(
 }
 
 // Benchmark control only. Finish the same rolling scan in a single turn.
-pub(super) fn one_turn(tx: &Fanout<'_>, out: &mut [u8]) -> (Reader, usize) {
-    let mut scan = tx.rolling();
+pub(super) fn one_turn(topic: &Topic<'_>, out: &mut [u8]) -> (Subscription, usize) {
+    let mut scan = topic.subscribe();
     let mut used = 0;
     loop {
-        used += tx.stage(&mut scan, &mut out[used..]).unwrap();
-        if let Some(reader) = scan.live() {
-            return (reader, used);
+        used += topic.read(&mut scan, &mut out[used..]).unwrap();
+        if scan.is_ready() {
+            return (scan, used);
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Linux loopback benchmark. Build hermes-broker in the same profile first.
 use hermes_broker::MAX_FRAME;
-use hermes_core::{Cursor, Entry, Frame, HEADER};
+use hermes_core::{Entry, Frame, HEADER, StreamValidator};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
@@ -132,7 +132,7 @@ fn snapshot(addr: SocketAddr, size: usize) -> Duration {
     let start = Instant::now();
     let mut socket = BufReader::with_capacity(128 << 10, connect(addr));
     let mut buf = vec![0; HEADER + 4 + size];
-    let mut cursor = Cursor::default();
+    let mut validator = StreamValidator::default();
     let mut seen = vec![false; 4096];
     loop {
         socket.read_exact(&mut buf[..HEADER]).unwrap();
@@ -145,7 +145,7 @@ fn snapshot(addr: SocketAddr, size: usize) -> Duration {
         let Some((frame, [])) = Frame::decode(&buf[..n]).unwrap() else {
             panic!("invalid snapshot")
         };
-        cursor.accept(frame).unwrap();
+        validator.accept(frame).unwrap();
         match frame {
             Frame::Put(e) => seen[u32::from_be_bytes(e.key.try_into().unwrap()) as usize] = true,
             Frame::Ready { .. } => {

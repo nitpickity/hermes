@@ -16,12 +16,12 @@ cargo run -p hermes-broker --example demo
   and feed each reply byte to `accept()` in order. If transport fails,
   `pending()` counts the outcomes still unknown. For large batches, read
   replies concurrently so neither socket direction blocks the other.
-- **Replica.** Give `Replica::new` slot and payload buffers sized for two
-  views. Each half must fit one replica, including [expiry overlap](../hermes-core/FANOUT.md#expiry-and-replica-capacity).
+- **Subscriber.** Give `Subscriber::new` slot and payload buffers sized for two
+  views. Each half must fit one complete view, including [expiry overlap](../hermes-core/TOPIC.md#expiry-and-subscriber-capacity).
   Pass complete frames to `apply` and call `advance` while idle. Supply
   nondecreasing Unix seconds. `head()` is absent until the first Ready.
   During recovery `is_live()` is false and `get` reads the last complete
-  view with local expiry. On error, drop the replica and reconnect with
+  view with local expiry. On error, drop the subscriber and reconnect with
   fresh state. The same buffers can be reused.
 
 ## Wire format
@@ -38,7 +38,7 @@ tag:u8  sequence:u64  expires_at:u64  key_len:u32  value_len:u32  key  value
 | 1 | Put | Absolute expiry in Unix seconds. An empty value is valid. |
 | 2 | Delete | Expiry and value length are zero. |
 | 3 | Ready | Sequence is the snapshot head. Expiry and both lengths are zero. |
-| 4 | Reset | Subscriber only. All 24 bytes after the tag are zero. |
+| 4 | Resync | Subscriber only. All 24 bytes after the tag are zero. |
 
 The Linux broker uses [in-stream recovery](../hermes-broker/README.md#recovering-without-reconnecting).
 
@@ -69,15 +69,15 @@ the outcome unknown. Idle publisher connections time out after 60 seconds.
 2. Apply puts and deletes to an empty private map. Sequences increase
    strictly and may have gaps. An expired put removes the previous value.
 3. At `Ready(head)`, expose the map. A cached snapshot may have newer
-   changes waiting in the ring. Expect consecutive updates from `head + 1`.
+   changes waiting in history. Expect consecutive updates from `head + 1`.
 4. Advance local time even when idle. Expiry sends no frame.
-5. On Reset during live delivery, repeat steps 2 and 3. Keep expiring the
+5. On Resync during live delivery, repeat steps 2 and 3. Keep expiring the
    old map until the replacement is ready. Replace the entire map at Ready,
-   whose head must be at least the last live sequence before Reset.
-6. On disconnect, invalid order or a failed update, discard the replica
+   whose head must be at least the last live sequence before Resync.
+6. On disconnect, invalid order or a failed update, discard the view
    and reconnect with a fresh map.
 
-The writer builds one [shared snapshot](../hermes-core/FANOUT.md#sharing-a-snapshot).
+The writer builds one [shared snapshot](../hermes-core/TOPIC.md#sharing-a-snapshot).
 Each socket drains it independently. The cache can be reused for 30 seconds
 and stays available longer while readers drain it, provided its continuation
-is still in the ring.
+is still in history.

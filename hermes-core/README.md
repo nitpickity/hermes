@@ -1,8 +1,8 @@
 # hermes-core
 
-One library provides storage and Sans-I/O replication. Use `Log` on its
-own, or pass it to [`Fanout`](FANOUT.md) to serve rolling snapshots and
-live updates. The host owns the buffers, sockets and clock.
+Use `Log` for standalone storage or [`Topic`](TOPIC.md) for rolling snapshots
+and live updates. Create an empty topic with `Topic::new` or supply an
+existing log with `Topic::from_log`. The host owns the buffers, sockets and clock.
 
 `Log` stores the latest live value for each key in memory. It keeps entries
 in the order of their most recent write. Overwriting a key moves it to the
@@ -75,7 +75,7 @@ Deadlines are absolute Unix seconds. Only `advance(now)` moves time forward.
 A key expires when `now >= expires_at`. An already expired write removes
 the previous value immediately. Older values never return.
 
-Each accepted `put` and each `remove` of a present key advances `head()`.
+Each accepted `put` and each `delete` of a present key advances `head()`.
 Expiry and removal of a missing key leave it unchanged.
 
 ## Reading the log
@@ -84,7 +84,7 @@ Expiry and removal of a missing key leave it unchanged.
 - `iter()` borrows a stable snapshot in publication order.
 - `since(seq)` returns surviving entries written after `seq`. It cannot
   tell you which keys disappeared.
-- [`Fanout::rolling()`](FANOUT.md#rolling-snapshot) lets writes proceed
-  during a snapshot. The ring supplies changes made during the scan.
+- [`Topic::subscribe()`](TOPIC.md#example) starts one stream. Call `Topic::read`
+  for current values, the `Ready` marker and subsequent changes.
 
 See [SPEC.md](../SPEC.md) for the full storage contract.

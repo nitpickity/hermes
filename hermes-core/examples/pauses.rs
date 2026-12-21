@@ -1,6 +1,6 @@
 //! Measure snapshot work on one writer. Zero calls means a scan completed
 //! in a single turn. Timings exclude publication and receiver checks.
-use hermes_core::{Cursor, Fanout, FanoutError, Frame, HEADER, Log, Ring, Slot};
+use hermes_core::{Frame, HEADER, Slot, StreamValidator, Topic, TopicError};
 use std::time::Instant;
 
 mod join;
@@ -10,13 +10,12 @@ fn run(puts: &[Put], writes: usize, calls: usize) {
     let mut slots = vec![Slot::default(); KEYS];
     // Enough append space for preload, warmup and the whole run without packing.
     let mut arena = vec![0; puts.iter().map(|p| p.size + 8).sum()];
-    let mut ring = vec![0; RING];
-    let log = Log::new(&mut slots, &mut arena, 0).unwrap();
-    let mut tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
+    let mut history = vec![0; RING];
+    let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
     let mut value = vec![0x5a; MAX_VALUE];
     let mut source = vec![0; KEYS];
-    let mut replica = vec![0; KEYS];
-    let mut cursor = Cursor::default();
+    let mut view = vec![0; KEYS];
+    let mut validator = StreamValidator::default();
     let mut input = Vec::new();
     let mut times = Vec::new();
     let mut seeks = 0;
@@ -35,8 +34,7 @@ fn run(puts: &[Put], writes: usize, calls: usize) {
     let mut batch = Vec::new();
     let mut used = 0;
     let mut sent = 0;
-    let mut join = None;
-    let mut reader = None;
+    let mut subscription = None;
     let mut image_bytes = 0;
     let mut caught_up = false;
     let mut turn = 0;
@@ -46,12 +44,13 @@ fn run(puts: &[Put], writes: usize, calls: usize) {
         for put in &puts[head..head + count] {
             head += 1;
             value[..8].copy_from_slice(&(head as u64).to_le_bytes());
-            tx.put(
-                &(put.key as u64).to_le_bytes(),
-                &value[..put.size],
-                u64::MAX,
-            )
-            .unwrap();
+            topic
+                .put(
+                    &(put.key as u64).to_le_bytes(),
+                    &value[..put.size],
+                    u64::MAX,
+                )
+                .unwrap();
             source[put.key] = head;
             if turn != 0 {
                 published += HEADER + 8 + put.size;
@@ -72,15 +71,12 @@ fn run(puts: &[Put], writes: usize, calls: usize) {
             batch.resize(capacity, 1);
             std::hint::black_box(&batch);
         }
-        let retained = match (&reader, &join) {
-            (Some(reader), _) => tx.pending(reader).map(|_| ()),
-            (_, Some(scan)) => tx.check_lag(scan),
-            _ => Ok(()),
-        };
-        match retained {
-            Err(FanoutError::Lagged) => break,
-            Ok(()) => (),
-            Err(e) => panic!("{e:?}"),
+        if let Some(stream) = &subscription {
+            match topic.has_pending(stream) {
+                Err(TopicError::Lagged) => break,
+                Ok(_) => (),
+                Err(e) => panic!("{e:?}"),
+            }
         }
 
         // One uninterrupted snapshot task per writer turn. A large staged
@@ -89,28 +85,25 @@ fn run(puts: &[Put], writes: usize, calls: usize) {
         input.extend_from_slice(&batch[sent..sent + n]);
         sent += n;
         let mut left = BUDGET - n;
-        if turn == 0 || (join.is_some() && left > 0) {
+        if turn == 0 || (subscription.is_some_and(|s| !s.is_ready()) && left > 0) {
             let start = Instant::now();
             if calls == 0 {
-                let (position, len) = one_turn(&tx, &mut batch);
-                reader = Some(position);
+                let (position, len) = one_turn(&topic, &mut batch);
+                subscription = Some(position);
                 scanned = KEYS;
                 used = len;
             } else {
-                let scan = join.get_or_insert_with(|| tx.rolling());
+                let scan = subscription.get_or_insert_with(|| topic.subscribe());
                 used = 0;
                 for _ in 0..calls {
-                    let n = tx.stage(scan, &mut batch[used..used + MAX_FRAME]).unwrap();
+                    let n = topic
+                        .read(scan, &mut batch[used..used + MAX_FRAME])
+                        .unwrap();
                     used += n;
                     if n == 0 {
                         seeks += 1;
                     }
-                    if let Some(position) = scan.live() {
-                        reader = Some(position);
-                        join = None;
-                        break;
-                    }
-                    if used >= left {
+                    if scan.is_ready() || used >= left {
                         break;
                     }
                 }
@@ -122,7 +115,11 @@ fn run(puts: &[Put], writes: usize, calls: usize) {
             let mut largest = 0;
             let mut replay = false;
             if calls != 0 {
-                let ready_bytes = if reader.is_some() { HEADER } else { 0 };
+                let ready_bytes = if subscription.is_some_and(|s| s.is_ready()) {
+                    HEADER
+                } else {
+                    0
+                };
                 let mut data = &batch[..used - ready_bytes];
                 while !data.is_empty() && !replaying {
                     match Frame::decode(data).unwrap() {
@@ -153,25 +150,27 @@ fn run(puts: &[Put], writes: usize, calls: usize) {
             left -= n;
         }
 
-        if let Some(position) = &mut reader {
+        if let Some(position) = &mut subscription
+            && position.is_ready()
+        {
             while left != 0 {
-                let live = tx.pending(position).unwrap();
+                let live = topic.pending(position).unwrap();
                 if live.is_empty() {
                     break;
                 }
                 let n = left.min(live.len());
                 input.extend_from_slice(&live[..n]);
-                tx.written(position, n).unwrap();
+                topic.written(position, n).unwrap();
                 left -= n;
             }
-            caught_up = sent == used && tx.pending(position).unwrap().is_empty();
+            caught_up = sent == used && topic.pending(position).unwrap().is_empty();
         }
         total_bytes += BUDGET - left;
-        ready |= receive(&mut input, &mut cursor, &mut replica, puts, &value);
+        ready |= receive(&mut input, &mut validator, &mut view, puts, &value);
         turn += 1;
         if caught_up {
             assert!(input.is_empty());
-            assert!(ready && source == replica);
+            assert!(ready && source == view);
             break;
         }
         if head + writes > puts.len() {

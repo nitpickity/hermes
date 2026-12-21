@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 //! Bounded publisher batches and subscriber state. The host owns transport and time.
 
-use hermes_core::{Cursor, Entry, Error as StorageError, Frame, HEADER, Log, Slot, WireError};
+use hermes_core::{Entry, Error as StorageError, Frame, Log, Slot, StreamValidator, WireError};
 
 /// Encode commands into a caller-owned buffer. A failed append leaves prior commands intact.
 pub struct Batch<'a> {
@@ -34,20 +34,7 @@ impl<'a> Batch<'a> {
     }
 
     fn append(&mut self, frame: Frame<'_>) -> Result<(), WireError> {
-        let mut header = [0; HEADER];
-        let parts = frame.encode(&mut header)?;
-        let end = parts
-            .iter()
-            .try_fold(self.used, |n, part| n.checked_add(part.len()))
-            .filter(|&n| n <= self.buf.len())
-            .ok_or(WireError::TooLarge)?;
-        let mut out = &mut self.buf[self.used..end];
-        for part in parts {
-            let (dst, rest) = out.split_at_mut(part.len());
-            dst.copy_from_slice(part);
-            out = rest;
-        }
-        self.used = end;
+        self.used += frame.encode_into(&mut self.buf[self.used..])?;
         // Every command occupies at least HEADER bytes.
         self.count += 1;
         Ok(())
@@ -103,23 +90,29 @@ pub enum Error {
 }
 
 /// One subscription. Recreate it from empty storage on reconnect or after an apply error.
-pub struct Replica<'a> {
+pub struct Subscriber<'a> {
     visible: Log<'a>,
-    subscription: Option<(Cursor, Log<'a>)>,
+    session: Option<Session<'a>>,
     head: Option<u64>,
-    live: bool,
 }
 
-impl<'a> Replica<'a> {
-    /// Each half of the slot and byte buffers must accommodate a full replica.
+struct Session<'a> {
+    validator: StreamValidator,
+    staging: Log<'a>,
+}
+
+impl<'a> Subscriber<'a> {
+    /// Each half of the slot and byte buffers must accommodate a complete view.
     pub fn new(slots: &'a mut [Slot], arena: &'a mut [u8], now: u64) -> Result<Self, StorageError> {
         let (next_slots, visible_slots) = slots.split_at_mut(slots.len() / 2);
         let (next_bytes, visible_bytes) = arena.split_at_mut(arena.len() / 2);
         Ok(Self {
             visible: Log::new(visible_slots, visible_bytes, now)?,
-            subscription: Some((Cursor::default(), Log::new(next_slots, next_bytes, now)?)),
+            session: Some(Session {
+                validator: StreamValidator::default(),
+                staging: Log::new(next_slots, next_bytes, now)?,
+            }),
             head: None,
-            live: false,
         })
     }
 
@@ -127,15 +120,21 @@ impl<'a> Replica<'a> {
     pub fn head(&self) -> Option<u64> {
         self.head
     }
+
     pub fn is_live(&self) -> bool {
-        self.live && self.subscription.is_some()
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.validator.live_head().is_some())
     }
+
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
         self.visible.get(key).map(|e| e.value)
     }
+
     pub fn len(&self) -> usize {
         self.visible.len()
     }
+
     pub fn is_empty(&self) -> bool {
         self.visible.is_empty()
     }
@@ -143,10 +142,10 @@ impl<'a> Replica<'a> {
     /// Advance expiry even while idle. Supply nondecreasing Unix seconds.
     pub fn advance(&mut self, now: u64) -> Result<(), StorageError> {
         self.visible.advance(now)?;
-        if !self.live
-            && let Some((_, staging)) = &mut self.subscription
+        if let Some(session) = &mut self.session
+            && session.validator.live_head().is_none()
         {
-            staging.advance(now)?;
+            session.staging.advance(now)?;
         }
         Ok(())
     }
@@ -155,44 +154,35 @@ impl<'a> Replica<'a> {
     /// so a later Ready cannot expose an incomplete replacement.
     pub fn apply(&mut self, frame: Frame<'_>, now: u64) -> Result<(), Error> {
         if let Err(error) = self.advance(now) {
-            self.subscription = None;
+            self.session = None;
             return Err(Error::Storage(error));
         }
         // Restore the subscription only after validation and application succeed.
-        let (mut cursor, mut staging) = self.subscription.take().ok_or(Error::Disconnected)?;
-        cursor.accept(frame).map_err(Error::Protocol)?;
-        let target = if self.live {
+        let mut session = self.session.take().ok_or(Error::Disconnected)?;
+        session.validator.accept(frame).map_err(Error::Protocol)?;
+        let live_head = session.validator.live_head();
+        let target = if live_head.is_some() {
             &mut self.visible
         } else {
-            &mut staging
+            &mut session.staging
         };
         match frame {
-            Frame::Reset => {
-                let (slots, arena) = staging.into_storage();
-                staging = Log::new(slots, arena, now).map_err(Error::Storage)?;
-                self.live = false;
+            Frame::Resync => {
+                let (slots, arena) = session.staging.into_storage();
+                session.staging = Log::new(slots, arena, now).map_err(Error::Storage)?;
             }
-            Frame::Ready { head } => {
-                core::mem::swap(&mut self.visible, &mut staging);
-                self.head = Some(head);
-                self.live = true;
-            }
+            Frame::Ready { .. } => core::mem::swap(&mut self.visible, &mut session.staging),
             Frame::Put(e) => {
                 target
                     .put(e.key, e.value, e.expires_at)
                     .map_err(Error::Storage)?;
-                if self.live {
-                    self.head = Some(e.seq);
-                }
             }
-            Frame::Delete { key, seq } => {
-                target.remove(key).map_err(Error::Storage)?;
-                if self.live {
-                    self.head = Some(seq);
-                }
+            Frame::Delete { key, .. } => {
+                target.delete(key).map_err(Error::Storage)?;
             }
         }
-        self.subscription = Some((cursor, staging));
+        self.head = live_head.or(self.head);
+        self.session = Some(session);
         Ok(())
     }
 }

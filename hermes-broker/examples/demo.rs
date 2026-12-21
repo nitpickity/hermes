@@ -1,8 +1,8 @@
-//! One broker, one publisher and two independent replicas on loopback.
+//! One broker, one publisher and two independent subscribers on loopback.
 mod support;
 use hermes_broker::{now, serve};
-use hermes_client::{Ack, Batch, Replica};
-use hermes_core::{Fanout, Log, Ring, Slot};
+use hermes_client::{Ack, Batch, Subscriber};
+use hermes_core::{Slot, Topic};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
@@ -32,6 +32,12 @@ fn publish(socket: &mut TcpStream, batch: Batch<'_>) -> io::Result<()> {
     Ok(())
 }
 
+struct Client<'a> {
+    name: &'static str,
+    reader: Reader,
+    subscriber: Subscriber<'a>,
+}
+
 fn main() -> io::Result<()> {
     let incoming = TcpListener::bind("127.0.0.1:0")?;
     let outgoing = TcpListener::bind("127.0.0.1:0")?;
@@ -42,13 +48,12 @@ fn main() -> io::Result<()> {
     writer.set_write_timeout(timeout)?;
     let mut slots = [Slot::default(); 8];
     let mut bytes = [0; 256];
-    let mut ring = [0; 128];
-    let log = Log::new(&mut slots, &mut bytes, now()).map_err(invalid)?;
-    let tx = Fanout::new(log, Ring::new(&mut ring).map_err(invalid)?);
+    let mut history = [0; 128];
+    let topic = Topic::new(&mut slots, &mut bytes, &mut history, now()).map_err(invalid)?;
     std::thread::scope(|scope| {
         let (stop, rx) = std::sync::mpsc::channel::<()>();
         let server = scope.spawn(move || {
-            serve(incoming, outgoing, tx, || {
+            serve(incoming, outgoing, topic, || {
                 matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
             })
         });
@@ -65,24 +70,33 @@ fn main() -> io::Result<()> {
             let socket = TcpStream::connect(address)?;
             socket.set_read_timeout(timeout)?;
             let mut reader = Reader::new(socket);
-            let mut replica = Replica::new(slots, bytes, 0).map_err(invalid)?;
-            while !replica.is_live() {
-                reader.read(&mut replica)?;
+            let mut subscriber = Subscriber::new(slots, bytes, 0).map_err(invalid)?;
+            while !subscriber.is_live() {
+                reader.read(&mut subscriber)?;
             }
-            assert_eq!(replica.head(), Some(2));
-            assert_eq!(replica.get(b"a"), Some(&b"new"[..]));
-            clients.push((name, reader, replica));
+            assert_eq!(subscriber.head(), Some(2));
+            assert_eq!(subscriber.get(b"a"), Some(&b"new"[..]));
+            clients.push(Client {
+                name,
+                reader,
+                subscriber,
+            });
         }
         let mut batch = Batch::new(&mut buf);
         batch.put(b"c", b"live", expiry).map_err(invalid)?;
         batch.delete(b"a").map_err(invalid)?;
         publish(&mut writer, batch)?;
-        for (name, mut reader, mut replica) in clients {
-            while replica.head() != Some(4) {
-                reader.read(&mut replica)?;
+        for Client {
+            name,
+            mut reader,
+            mut subscriber,
+        } in clients
+        {
+            while subscriber.head() != Some(4) {
+                reader.read(&mut subscriber)?;
             }
-            assert_eq!(replica.get(b"c"), Some(&b"live"[..]));
-            assert_eq!(replica.get(b"a"), None);
+            assert_eq!(subscriber.get(b"c"), Some(&b"live"[..]));
+            assert_eq!(subscriber.get(b"a"), None);
             println!("{name}: snapshot a=new @2, live c=live @3, delete a @4");
         }
         drop(stop);

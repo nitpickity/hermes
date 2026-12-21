@@ -1,6 +1,6 @@
 //! Simulate reconnects with a shared link budget. Each CSV row reports
 //! logical catch-up time in ms and measured writer work in ns. No TCP.
-use hermes_core::{Cursor, Fanout, FanoutError, Log, Reader, Ring, Rolling, Slot};
+use hermes_core::{Slot, StreamValidator, Subscription, Topic, TopicError};
 use std::time::Instant;
 
 mod join;
@@ -26,16 +26,15 @@ struct Case {
 struct Cache {
     image: Vec<u8>,
     used: usize,
-    scan: Option<Rolling>,
-    start: Option<Reader>,
+    subscription: Option<Subscription>,
     builds: usize,
 }
 
-fn stage(tx: &Fanout<'_>, scan: &mut Rolling, dst: &mut [u8], budget: usize) -> usize {
+fn stage(topic: &Topic<'_>, scan: &mut Subscription, dst: &mut [u8], budget: usize) -> usize {
     let mut used = 0;
     for _ in 0..256 {
-        used += tx.stage(scan, &mut dst[used..used + MAX_FRAME]).unwrap();
-        if used >= budget || scan.live().is_some() {
+        used += topic.read(scan, &mut dst[used..used + MAX_FRAME]).unwrap();
+        if used >= budget || scan.is_ready() {
             break;
         }
     }
@@ -44,39 +43,35 @@ fn stage(tx: &Fanout<'_>, scan: &mut Rolling, dst: &mut [u8], budget: usize) -> 
 
 impl Cache {
     // All arrivals are inside the demo's 30 second cache lifetime.
-    fn admit(&mut self, tx: &Fanout<'_>, method: Method) -> Source {
-        if let Some(scan) = &self.scan
-            && tx.check_lag(scan).is_ok()
+    fn admit(&mut self, topic: &Topic<'_>, method: Method) -> Source {
+        if let Some(subscription) = self.subscription
+            && topic.has_pending(&subscription).is_ok()
         {
-            return Source::Shared;
-        }
-        if let Some(reader) = self.start
-            && tx.pending(&reader).is_ok()
-        {
-            return Source::Live(reader);
+            return if subscription.is_ready() {
+                Source::Private(subscription)
+            } else {
+                Source::Shared
+            };
         }
         self.builds += 1;
-        self.used = 0;
         if method == Method::Image {
-            let (reader, used) = one_turn(tx, &mut self.image);
+            let (subscription, used) = one_turn(topic, &mut self.image);
             self.used = used;
-            self.start = Some(reader);
-            Source::Live(reader)
+            self.subscription = Some(subscription);
+            Source::Private(subscription)
         } else {
-            self.scan = Some(tx.rolling());
-            self.start = None;
+            self.used = 0;
+            self.subscription = Some(topic.subscribe());
             Source::Shared
         }
     }
 
-    fn fill(&mut self, tx: &Fanout<'_>, work: &mut u128) {
-        if let Some(scan) = &mut self.scan {
+    fn fill(&mut self, topic: &Topic<'_>, work: &mut u128) {
+        if let Some(subscription) = &mut self.subscription
+            && !subscription.is_ready()
+        {
             let start = Instant::now();
-            self.used += stage(tx, scan, &mut self.image[self.used..], BUDGET);
-            if let Some(reader) = scan.live() {
-                self.start = Some(reader);
-                self.scan = None;
-            }
+            self.used += stage(topic, subscription, &mut self.image[self.used..], BUDGET);
             *work += start.elapsed().as_nanos();
         }
     }
@@ -84,8 +79,7 @@ impl Cache {
 
 enum Source {
     Shared,
-    Scan(Rolling),
-    Live(Reader),
+    Private(Subscription),
 }
 
 // One independently advancing stream. Lockstep readers share every byte,
@@ -95,13 +89,13 @@ struct Stream {
     batch: Vec<u8>,
     unsent: std::ops::Range<usize>,
     input: Vec<u8>,
-    cursor: Cursor,
+    validator: StreamValidator,
     ready: bool,
-    replica: Vec<usize>,
+    view: Vec<usize>,
 }
 
 impl Stream {
-    fn new(tx: &Fanout<'_>, cache: &mut Cache, method: Method, work: &mut u128) -> Self {
+    fn new(topic: &Topic<'_>, cache: &mut Cache, method: Method, work: &mut u128) -> Self {
         let image = matches!(method, Method::Image | Method::Shared);
         let batch = if image {
             Vec::new()
@@ -111,9 +105,9 @@ impl Stream {
         std::hint::black_box(&batch);
         let start = Instant::now();
         let (source, used) = if image {
-            (cache.admit(tx, method), cache.used)
+            (cache.admit(topic, method), cache.used)
         } else {
-            (Source::Scan(tx.rolling()), 0)
+            (Source::Private(topic.subscribe()), 0)
         };
         *work += start.elapsed().as_nanos();
         Self {
@@ -121,9 +115,9 @@ impl Stream {
             batch,
             unsent: 0..used,
             input: Vec::new(),
-            cursor: Cursor::default(),
+            validator: StreamValidator::default(),
             ready: false,
-            replica: vec![0; KEYS],
+            view: vec![0; KEYS],
         }
     }
 
@@ -131,22 +125,23 @@ impl Stream {
     fn follow(&mut self, cache: &Cache) {
         if matches!(self.source, Source::Shared) {
             self.unsent.end = cache.used;
-            if let Some(reader) = cache.start {
-                self.source = Source::Live(reader);
+            if let Some(reader) = cache.subscription
+                && reader.is_ready()
+            {
+                self.source = Source::Private(reader);
             }
         }
     }
 
-    fn lagged(&self, tx: &Fanout<'_>, cache: &Cache) -> bool {
-        let retained = match &self.source {
-            Source::Shared => tx.check_lag(cache.scan.as_ref().unwrap()),
-            Source::Scan(scan) => tx.check_lag(scan),
-            Source::Live(reader) => tx.pending(reader).map(|_| ()),
+    fn lagged(&self, topic: &Topic<'_>, cache: &Cache) -> bool {
+        let subscription = match &self.source {
+            Source::Shared => cache.subscription.as_ref().unwrap(),
+            Source::Private(subscription) => subscription,
         };
-        retained == Err(FanoutError::Lagged)
+        topic.has_pending(subscription) == Err(TopicError::Lagged)
     }
 
-    fn send(&mut self, tx: &Fanout<'_>, image: &[u8], budget: usize, work: &mut u128) -> usize {
+    fn send(&mut self, topic: &Topic<'_>, image: &[u8], budget: usize, work: &mut u128) -> usize {
         let mut left = budget;
         let mut staged = false;
         while left > 0 {
@@ -164,24 +159,23 @@ impl Stream {
             } else {
                 match &mut self.source {
                     Source::Shared => break,
-                    Source::Scan(_) if staged => break,
-                    Source::Scan(scan) => {
-                        let start = Instant::now();
-                        self.unsent = 0..stage(tx, scan, &mut self.batch, left);
-                        if let Some(reader) = scan.live() {
-                            self.source = Source::Live(reader);
+                    Source::Private(scan) if !scan.is_ready() => {
+                        if staged {
+                            break;
                         }
+                        let start = Instant::now();
+                        self.unsent = 0..stage(topic, scan, &mut self.batch, left);
                         staged = true;
                         *work += start.elapsed().as_nanos();
                     }
-                    Source::Live(reader) => {
-                        let live = tx.pending(reader).unwrap();
+                    Source::Private(reader) => {
+                        let live = topic.pending(reader).unwrap();
                         if live.is_empty() {
                             break;
                         }
                         let n = left.min(live.len());
                         self.input.extend_from_slice(&live[..n]);
-                        tx.written(reader, n).unwrap();
+                        topic.written(reader, n).unwrap();
                         left -= n;
                     }
                 }
@@ -194,9 +188,8 @@ impl Stream {
 fn run(case: &Case, method: Method, puts: &[Put]) {
     let mut slots = vec![Slot::default(); KEYS];
     let mut arena = vec![0; puts.iter().map(|p| p.size + 8).sum()];
-    let mut ring = vec![0; RING];
-    let log = Log::new(&mut slots, &mut arena, 0).unwrap();
-    let mut tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
+    let mut history = vec![0; RING];
+    let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
     let mut source = vec![0; KEYS];
     let mut value = vec![0x5a; MAX_VALUE];
     let mut cache = Cache::default();
@@ -231,19 +224,20 @@ fn run(case: &Case, method: Method, puts: &[Put]) {
         for put in &puts[head..head + count] {
             head += 1;
             value[..8].copy_from_slice(&(head as u64).to_le_bytes());
-            tx.put(
-                &(put.key as u64).to_le_bytes(),
-                &value[..put.size],
-                u64::MAX,
-            )
-            .unwrap();
+            topic
+                .put(
+                    &(put.key as u64).to_le_bytes(),
+                    &value[..put.size],
+                    u64::MAX,
+                )
+                .unwrap();
             source[put.key] = head;
         }
         let mut work = 0;
         // Drop invalid readers before reusing a stale image. Retry once.
         for (i, slot) in streams.iter_mut().enumerate() {
             if let Some(stream) = slot
-                && stream.lagged(&tx, &cache)
+                && stream.lagged(&topic, &cache)
             {
                 *slot = None;
                 if retries[i] == 0 {
@@ -256,10 +250,10 @@ fn run(case: &Case, method: Method, puts: &[Put]) {
         }
         for (i, slot) in streams.iter_mut().enumerate() {
             if arrivals[i] == ms {
-                *slot = Some(Stream::new(&tx, &mut cache, method, &mut work));
+                *slot = Some(Stream::new(&topic, &mut cache, method, &mut work));
             }
         }
-        cache.fill(&tx, &mut work);
+        cache.fill(&topic, &mut work);
         let staged: usize = streams.iter().flatten().map(|s| s.batch.len()).sum();
         peak_bytes = peak_bytes.max(cache.used + staged);
         for (i, slot) in streams.iter_mut().enumerate() {
@@ -269,19 +263,19 @@ fn run(case: &Case, method: Method, puts: &[Put]) {
             if case.name == "stall" && i == 0 && (1_000..7_000).contains(&ms) {
                 continue;
             }
-            bytes += copies * stream.send(&tx, &cache.image, case.kib_per_ms * KIB, &mut work);
+            bytes += copies * stream.send(&topic, &cache.image, case.kib_per_ms * KIB, &mut work);
             stream.ready |= receive(
                 &mut stream.input,
-                &mut stream.cursor,
-                &mut stream.replica,
+                &mut stream.validator,
+                &mut stream.view,
                 puts,
                 &value,
             );
-            if let Source::Live(reader) = &stream.source
+            if let Source::Private(reader) = &stream.source
                 && stream.unsent.is_empty()
-                && tx.pending(reader).unwrap().is_empty()
+                && !topic.has_pending(reader).unwrap()
             {
-                assert!(stream.ready && stream.input.is_empty() && stream.replica == source);
+                assert!(stream.ready && stream.input.is_empty() && stream.view == source);
                 let elapsed = ms + 1 - i * case.spacing_ms;
                 slowest = slowest.max(elapsed);
                 if i != 0 || copies > 1 {
@@ -357,37 +351,37 @@ fn shared_scan_replays_deletes_for_a_reader_joining_mid_build() {
     use hermes_core::Frame;
     let mut slots = [Slot::default(); 3];
     let mut arena = vec![0; BUDGET + 16];
-    let mut ring = vec![0; BUDGET + 256];
-    let mut log = Log::new(&mut slots, &mut arena, 0).unwrap();
+    let mut history = vec![0; BUDGET + 256];
+    let mut log = hermes_core::Log::new(&mut slots, &mut arena, 0).unwrap();
     let value = vec![1; BUDGET / 2];
     log.put(b"a", &value, 9).unwrap();
     log.put(b"b", &value, 9).unwrap();
     log.put(b"c", b"v", 9).unwrap();
-    let mut tx = Fanout::new(log, Ring::new(&mut ring).unwrap());
+    let mut topic = Topic::from_log(log, &mut history).unwrap();
     let mut cache = Cache {
         image: vec![0; 2 * BUDGET + MAX_FRAME],
         ..Cache::default()
     };
     let mut work = 0;
-    let mut early = Stream::new(&tx, &mut cache, Method::Shared, &mut work);
-    cache.fill(&tx, &mut work);
+    let mut early = Stream::new(&topic, &mut cache, Method::Shared, &mut work);
+    cache.fill(&topic, &mut work);
     early.follow(&cache);
     assert!(matches!(early.source, Source::Shared));
-    assert_eq!(early.send(&tx, &cache.image, 7, &mut work), 7);
-    tx.remove(b"a").unwrap();
-    let late = Stream::new(&tx, &mut cache, Method::Shared, &mut work);
-    cache.fill(&tx, &mut work);
+    assert_eq!(early.send(&topic, &cache.image, 7, &mut work), 7);
+    topic.delete(b"a").unwrap();
+    let late = Stream::new(&topic, &mut cache, Method::Shared, &mut work);
+    cache.fill(&topic, &mut work);
     assert_eq!(cache.builds, 1);
-    assert!(cache.scan.is_none());
-    tx.remove(b"b").unwrap();
+    assert!(cache.subscription.unwrap().is_ready());
+    topic.delete(b"b").unwrap();
 
     for mut stream in [early, late] {
         stream.follow(&cache);
-        stream.send(&tx, &cache.image, 2 * BUDGET, &mut work);
+        stream.send(&topic, &cache.image, 2 * BUDGET, &mut work);
         let mut input = stream.input.as_slice();
         let mut frames = std::iter::from_fn(|| {
             let (frame, rest) = Frame::decode(input).unwrap()?;
-            stream.cursor.accept(frame).unwrap();
+            stream.validator.accept(frame).unwrap();
             input = rest;
             Some(frame)
         });

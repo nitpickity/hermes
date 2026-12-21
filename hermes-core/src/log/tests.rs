@@ -7,10 +7,10 @@ fn exhausted_sequence_still_allows_expiration() {
     log.head_seq = u64::MAX - 1;
     assert_eq!(log.put(b"", b"", 1), Ok(u64::MAX));
     assert_eq!(log.put(b"a", b"b", 2), Err(SequenceExhausted));
-    assert_eq!(log.remove(b""), Err(SequenceExhausted));
+    assert_eq!(log.delete(b""), Err(SequenceExhausted));
     assert_eq!(log.get(b"").unwrap().seq, u64::MAX);
     log.advance(1).unwrap();
-    assert_eq!(log.remove(b""), Ok(None));
+    assert_eq!(log.delete(b""), Ok(None));
 }
 
 #[test]
@@ -103,8 +103,8 @@ fn tiny_layouts_preserve_links_and_bounds() {
                         3 => log.put(b"d", b"", 2).map(drop),
                         4 => log.put(b"b", b"123", 2).map(drop),
                         5 => log.put(b"a", b"expired", 0).map(drop),
-                        6 => log.remove(b"").map(drop),
-                        7 => log.remove(b"a").map(drop),
+                        6 => log.delete(b"").map(drop),
+                        7 => log.delete(b"a").map(drop),
                         8 => log.advance(1),
                         _ => log.advance(0),
                     };

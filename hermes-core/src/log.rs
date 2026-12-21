@@ -52,7 +52,7 @@ pub struct Slot {
 const NONE: u32 = u32::MAX;
 
 /// A resumable walk over survivors at or below the head captured by Log::scan.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Scan {
     through_seq: u64,
     emitted_seq: u64,
@@ -81,6 +81,15 @@ pub struct Log<'a> {
     now: u64,
     // Removing the earliest entry can make this too early, never too late.
     next_expiry: u64,
+}
+
+impl core::fmt::Debug for Log<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Log")
+            .field("head", &self.head())
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> Log<'a> {
@@ -350,7 +359,7 @@ impl<'a> Log<'a> {
         packed_end as usize
     }
 
-    pub fn remove(&mut self, key: &[u8]) -> Result<Option<u64>, Error> {
+    pub fn delete(&mut self, key: &[u8]) -> Result<Option<u64>, Error> {
         let Some(index) = self.find(key) else {
             return Ok(None);
         };

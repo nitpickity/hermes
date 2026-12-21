@@ -31,7 +31,7 @@ struct State {
 struct Worker {
     returned: mpsc::Receiver<Subscriber>,
     // First byte not yet queued for this worker.
-    cursor: Option<Reader>,
+    cursor: Option<Subscription>,
     state: Arc<State>,
     capacity: usize,
     send: mpsc::SyncSender<Message>,
@@ -50,43 +50,47 @@ pub(super) struct Workers {
     next: usize,
 }
 
-pub(super) fn layout(l: &Limits) -> io::Result<(usize, usize)> {
-    if l.workers == 0 || l.workers > l.subscribers || l.queue == 0 {
+pub(super) struct PoolLayout {
+    pub(super) batches: usize,
+    pub(super) bytes_per_batch: usize,
+}
+
+pub(super) fn pool_layout(limits: &Limits) -> io::Result<PoolLayout> {
+    if limits.workers == 0 || limits.workers > limits.subscribers || limits.queue == 0 {
         return Err(invalid("invalid worker count or queue length"));
     }
     // Each worker can hold a history and one outstanding data message.
     // One further slot is always exclusively available to the writer.
-    let slots = l
+    let batches = limits
         .queue
         .checked_add(1)
-        .and_then(|n| n.checked_mul(l.workers))
+        .and_then(|n| n.checked_mul(limits.workers))
         .and_then(|n| n.checked_add(1))
         .ok_or_else(|| invalid("worker queue overflow"))?;
-    let chunk = l.budget.max(l.frame).min(l.ring);
-    Ok((slots, chunk))
+    Ok(PoolLayout {
+        batches,
+        bytes_per_batch: limits.budget.max(limits.frame).min(limits.ring),
+    })
 }
 
 impl Workers {
-    pub(super) fn start(l: &Limits) -> io::Result<Self> {
-        let mut group = Self {
-            workers: Vec::new(),
-            pool: Vec::new(),
-            next: 0,
-        };
-        let (slots, chunk) = layout(l)?;
-        group.pool.try_reserve_exact(slots)?;
-        for _ in 0..slots {
+    pub(super) fn start(limits: &Limits) -> io::Result<Self> {
+        let mut group = Self::default();
+        let layout = pool_layout(limits)?;
+        group.pool.try_reserve_exact(layout.batches)?;
+        for _ in 0..layout.batches {
             let mut bytes = Vec::new();
-            bytes.try_reserve_exact(chunk)?;
+            bytes.try_reserve_exact(layout.bytes_per_batch)?;
             group.pool.push(Arc::new(bytes));
         }
-        group.workers.try_reserve_exact(l.workers)?;
-        for i in 0..l.workers {
-            let capacity = l.subscribers / l.workers + usize::from(i < l.subscribers % l.workers);
-            let (mut output, returned) = Output::new(capacity, l.queue, l.budget)?;
+        group.workers.try_reserve_exact(limits.workers)?;
+        for i in 0..limits.workers {
+            let capacity = limits.subscribers / limits.workers
+                + usize::from(i < limits.subscribers % limits.workers);
+            let (mut output, returned) = Output::new(capacity, limits.queue, limits.budget)?;
             let state = Arc::new(State::default());
-            let (send, recv) = mpsc::sync_channel(l.queue);
-            let runner = if l.workers == 1 {
+            let (send, recv) = mpsc::sync_channel(limits.queue);
+            let runner = if limits.workers == 1 {
                 Runner::Inline(output, recv)
             } else {
                 let shared = state.clone();
@@ -122,14 +126,15 @@ impl Workers {
             .sum()
     }
 
-    pub(super) fn handoff(&mut self, clients: &mut Vec<Subscriber>, tx: &Fanout<'_>) {
+    pub(super) fn handoff(&mut self, clients: &mut Vec<Subscriber>, topic: &Topic<'_>) {
         let mut i = 0;
         'handoff: while i < clients.len() {
             let Position::Live(reader) = clients[i].position else {
                 i += 1;
                 continue;
             };
-            if clients[i].has_tail() || !tx.pending(&reader).is_ok_and(|bytes| bytes.is_empty()) {
+            if clients[i].has_tail() || !topic.pending(&reader).is_ok_and(|bytes| bytes.is_empty())
+            {
                 i += 1;
                 continue;
             }
@@ -187,7 +192,7 @@ impl Workers {
         100
     }
 
-    pub(super) fn distribute(&mut self, tx: &Fanout<'_>) -> bool {
+    pub(super) fn distribute(&mut self, topic: &Topic<'_>) -> bool {
         // A busy worker leaves its backlog in the ring. Never make another
         // copy just to retry a full queue. Workers at the same position share
         // the next chunk even when another worker is behind.
@@ -198,7 +203,7 @@ impl Workers {
                 worker.cursor = None;
                 continue;
             }
-            match tx.pending(&start) {
+            match topic.pending(&start) {
                 Err(_) => {
                     worker.invalidate();
                     continue;
@@ -209,7 +214,7 @@ impl Workers {
                 Ok(_) => {}
             }
             let mut end = start;
-            let Some(batch) = stage(&mut self.pool, tx, &mut end) else {
+            let Some(batch) = stage(&mut self.pool, topic, &mut end) else {
                 worker.invalidate();
                 continue;
             };
@@ -229,7 +234,7 @@ impl Workers {
         }
         self.workers.iter().any(|w| {
             w.cursor
-                .is_some_and(|r| tx.pending(&r).is_ok_and(|bytes| !bytes.is_empty()))
+                .is_some_and(|r| topic.pending(&r).is_ok_and(|bytes| !bytes.is_empty()))
         })
     }
 }
@@ -241,10 +246,14 @@ impl Worker {
     }
 }
 
-fn stage<'a>(pool: &'a mut [Batch], tx: &Fanout<'_>, reader: &mut Reader) -> Option<&'a Batch> {
+fn stage<'a>(
+    pool: &'a mut [Batch],
+    topic: &Topic<'_>,
+    reader: &mut Subscription,
+) -> Option<&'a Batch> {
     let batch = pool.iter_mut().find(|b| Arc::strong_count(b) == 1)?;
     let buf = Arc::get_mut(batch)?;
-    recovery::stage(tx, reader, buf).ok()?;
+    recovery::stage(topic, reader, buf).ok()?;
     Some(batch)
 }
 
@@ -321,7 +330,7 @@ fn return_socket(
     data: &[u8],
     offset: usize,
 ) -> bool {
-    let mut client = Subscriber::new(socket, Position::Reset);
+    let mut client = Subscriber::new(socket, Position::Resync);
     client.progress = progress;
     client.recovery.last = last;
     client.restart(data, offset).is_ok() && out.try_send(client).is_ok()
@@ -367,7 +376,7 @@ impl Output {
         ))
     }
     // A worker must recover the suffix before releasing the batch that
-    // owns it. A returned socket holds at most one frame plus Reset.
+    // owns it. A returned socket holds at most one frame plus Resync.
     fn recover(&mut self, all: bool) -> usize {
         let start = self.end - self.history.len() as u128;
         let mut closed = 0;
@@ -613,18 +622,15 @@ mod tests {
         let mut slots = [Slot::default()];
         let mut arena = [0; 2];
         let mut ring = [0; HEADER];
-        let tx = Fanout::new(
-            Log::new(&mut slots, &mut arena, 0).unwrap(),
-            Ring::new(&mut ring).unwrap(),
-        );
+        let topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
         while recovering.has_tail() {
             recovering
-                .write_resumable(&tx, None, 5, &mut Vec::new())
+                .write_resumable(&topic, None, 5, &mut Vec::new())
                 .unwrap();
         }
-        let mut reset = [0; HEADER];
-        Frame::Reset.encode(&mut reset).unwrap();
-        let expected = [&frame[..], &next, &reset].concat();
+        let mut resync = [0; HEADER];
+        Frame::Resync.encode(&mut resync).unwrap();
+        let expected = [&frame[..], &next, &resync].concat();
         let mut bytes = vec![0; expected.len()];
         client.read_exact(&mut bytes).unwrap();
         assert_eq!(bytes, expected);
@@ -659,14 +665,11 @@ mod tests {
         let mut slots = [Slot::default()];
         let mut arena = [0; 2];
         let mut ring = [0; HEADER + 5];
-        let mut tx = Fanout::new(
-            Log::new(&mut slots, &mut arena, 0).unwrap(),
-            Ring::new(&mut ring).unwrap(),
-        );
-        tx.put(b"k", b"a", 9).unwrap();
-        let mut join = tx.rolling();
-        while join.live().is_none() {
-            tx.stage(&mut join, &mut [0; HEADER + 2]).unwrap();
+        let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
+        topic.put(b"k", b"a", 9).unwrap();
+        let mut join = topic.subscribe();
+        while !join.is_ready() {
+            topic.read(&mut join, &mut [0; HEADER + 2]).unwrap();
         }
         let mut workers = Workers::default();
 
@@ -679,15 +682,15 @@ mod tests {
             inboxes.push(recv);
             workers.workers.push(Worker {
                 returned: mpsc::sync_channel(1).1,
-                cursor: join.live(),
+                cursor: Some(join),
                 state,
                 capacity: 1,
                 send,
                 runner: Runner::Thread(thread::spawn(|| {})),
             });
         }
-        tx.put(b"k", b"b", 9).unwrap();
-        workers.distribute(&tx);
+        topic.put(b"k", b"b", 9).unwrap();
+        workers.distribute(&topic);
         let batches: Vec<_> = inboxes
             .iter()
             .map(|inbox| {
@@ -705,8 +708,8 @@ mod tests {
         for w in &workers.workers {
             w.state.busy.store(false, Ordering::Release);
         }
-        tx.remove(b"k").unwrap();
-        workers.distribute(&tx);
+        topic.delete(b"k").unwrap();
+        workers.distribute(&topic);
         for inbox in inboxes {
             let Message::Data(batch) = inbox.try_recv().unwrap() else {
                 panic!("expected data")
@@ -723,12 +726,9 @@ mod tests {
         let mut slots = [Slot::default()];
         let mut arena = [0; 2];
         let mut ring = [0; 2 * (HEADER + 2)];
-        let mut tx = Fanout::new(
-            Log::new(&mut slots, &mut arena, 0).unwrap(),
-            Ring::new(&mut ring).unwrap(),
-        );
-        let mut join = tx.rolling();
-        tx.stage(&mut join, &mut [0; HEADER]).unwrap();
+        let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
+        let mut join = topic.subscribe();
+        topic.read(&mut join, &mut [0; HEADER]).unwrap();
         let mut workers = Workers::default();
         for _ in 0..3 {
             workers.pool.push(Arc::new(Vec::with_capacity(HEADER + 2)));
@@ -741,7 +741,7 @@ mod tests {
             inboxes.push(recv);
             workers.workers.push(Worker {
                 returned: mpsc::sync_channel(1).1,
-                cursor: join.live(),
+                cursor: Some(join),
                 state,
                 capacity: 2,
                 send,
@@ -761,41 +761,38 @@ mod tests {
                 matches!(Frame::decode(&batch).unwrap(),Some((Frame::Put(e),[])) if e.seq==seq)
             );
         };
-        tx.put(b"k", b"a", 9).unwrap();
-        assert!(workers.distribute(&tx));
+        topic.put(b"k", b"a", 9).unwrap();
+        assert!(workers.distribute(&topic));
         assert!(matches!(inboxes[0].try_recv(), Ok(Message::Join(_, _))));
         read(1, 1);
         workers.workers[1]
             .state
             .busy
             .store(false, Ordering::Release);
-        tx.put(b"k", b"b", 9).unwrap();
-        assert!(workers.distribute(&tx));
+        topic.put(b"k", b"b", 9).unwrap();
+        assert!(workers.distribute(&topic));
         read(1, 2);
         // The slow worker has only staged the first chunk. A late socket
         // cannot join it before its second chunk is queued.
-        let mut late = tx.rolling();
-        while late.live().is_none() {
-            tx.stage(&mut late, &mut [0; HEADER + 2]).unwrap();
+        let mut late = topic.subscribe();
+        while !late.is_ready() {
+            topic.read(&mut late, &mut [0; HEADER + 2]).unwrap();
         }
         let (socket, _client) = pair();
-        let mut clients = vec![Subscriber::new(
-            socket,
-            Position::Live(late.live().unwrap()),
-        )];
-        workers.handoff(&mut clients, &tx);
+        let mut clients = vec![Subscriber::new(socket, Position::Live(late))];
+        workers.handoff(&mut clients, &topic);
         assert!(clients.is_empty());
         assert!(matches!(inboxes[1].try_recv(), Ok(Message::Join(_, _))));
         read(0, 1);
-        assert!(workers.distribute(&tx));
+        assert!(workers.distribute(&topic));
         assert!(inboxes[0].try_recv().is_err());
         workers.workers[0]
             .state
             .busy
             .store(false, Ordering::Release);
-        assert!(!workers.distribute(&tx));
+        assert!(!workers.distribute(&topic));
         read(0, 2);
-        assert!(!workers.distribute(&tx));
+        assert!(!workers.distribute(&topic));
         assert!(inboxes.iter().all(|rx| rx.try_recv().is_err()));
         assert!(
             workers
@@ -817,12 +814,9 @@ mod tests {
         let mut slots = [Slot::default(); 1];
         let mut arena = [0; 2];
         let mut ring = [0; HEADER + 2];
-        let mut tx = Fanout::new(
-            Log::new(&mut slots, &mut arena, 0).unwrap(),
-            Ring::new(&mut ring).unwrap(),
-        );
-        let mut join = tx.rolling();
-        tx.stage(&mut join, &mut [0; HEADER]).unwrap();
+        let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
+        let mut join = topic.subscribe();
+        topic.read(&mut join, &mut [0; HEADER]).unwrap();
         let mut workers = Workers {
             pool: vec![Arc::new(Vec::with_capacity(HEADER + 2))],
             workers: Vec::new(),
@@ -838,20 +832,20 @@ mod tests {
         });
         workers.workers.push(Worker {
             returned,
-            cursor: join.live(),
+            cursor: Some(join),
             state: state.clone(),
             capacity: 1,
             send,
             runner: Runner::Thread(thread),
         });
-        tx.put(b"k", b"a", 9).unwrap();
-        workers.distribute(&tx);
+        topic.put(b"k", b"a", 9).unwrap();
+        workers.distribute(&topic);
         assert!(!state.lost.load(Ordering::Acquire));
         // The outstanding batch fills the ring exactly.
-        assert!(workers.distribute(&tx));
+        assert!(workers.distribute(&topic));
         assert!(!state.lost.load(Ordering::Acquire));
-        tx.put(b"k", b"d", 9).unwrap();
-        workers.distribute(&tx);
+        topic.put(b"k", b"d", 9).unwrap();
+        workers.distribute(&topic);
         assert!(state.lost.load(Ordering::Acquire));
         start.send(()).unwrap();
 
@@ -866,16 +860,16 @@ mod tests {
         assert_eq!(workers.active(), 0);
         let mut scratch = Vec::with_capacity(HEADER + 2);
         clients[0]
-            .write_resumable(&tx, None, HEADER, &mut scratch)
+            .write_resumable(&topic, None, HEADER, &mut scratch)
             .unwrap();
-        let mut reset = [0; HEADER];
-        old_client.read_exact(&mut reset).unwrap();
-        assert_eq!(Frame::decode(&reset), Ok(Some((Frame::Reset, &[][..]))));
+        let mut resync = [0; HEADER];
+        old_client.read_exact(&mut resync).unwrap();
+        assert_eq!(Frame::decode(&resync), Ok(Some((Frame::Resync, &[][..]))));
         let mut snapshot = None;
-        recovery::rejoin(&mut clients, &mut snapshot, &tx);
-        snapshot.as_mut().unwrap().step(&tx).unwrap();
+        recovery::rejoin(&mut clients, &mut snapshot, &topic);
+        snapshot.as_mut().unwrap().step(&topic).unwrap();
         clients[0]
-            .write_resumable(&tx, snapshot.as_ref(), 128, &mut scratch)
+            .write_resumable(&topic, snapshot.as_ref(), 128, &mut scratch)
             .unwrap();
         let mut image = [0; 2 * HEADER + 2];
         old_client.read_exact(&mut image).unwrap();
@@ -885,15 +879,15 @@ mod tests {
             Frame::decode(rest),
             Ok(Some((Frame::Ready { head: 2 }, &[][..])))
         );
-        workers.handoff(&mut clients, &tx);
+        workers.handoff(&mut clients, &topic);
         assert!(clients.is_empty());
         // A no-op and a rejected write generate no bytes.
-        tx.remove(b"x").unwrap();
-        assert!(tx.put(b"x", b"b", 9).is_err());
-        workers.distribute(&tx);
+        topic.delete(b"x").unwrap();
+        assert!(topic.put(b"x", b"b", 9).is_err());
+        workers.distribute(&topic);
         assert!(!state.lost.load(Ordering::Acquire));
-        tx.put(b"k", b"b", 9).unwrap();
-        workers.distribute(&tx);
+        topic.put(b"k", b"b", 9).unwrap();
+        workers.distribute(&topic);
         let mut buf = [0; HEADER + 2];
         old_client.read_exact(&mut buf).unwrap();
         assert!(
