@@ -1,36 +1,15 @@
 //! One broker, one publisher and two independent subscribers on loopback.
+#[path = "../../hermes-client/examples/support/mod.rs"]
 mod support;
-use hermes_broker::{now, serve};
-use hermes_client::{Ack, Batch, Subscriber};
+use hermes_client::{Batch, Subscriber};
 use hermes_core::{Slot, Topic};
-use std::io::{self, Read, Write};
+use hermes_linux::{now, serve};
+use std::io;
+#[cfg(test)]
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
-use support::{Reader, invalid};
-
-fn publish(socket: &mut TcpStream, batch: Batch<'_>) -> io::Result<()> {
-    let (bytes, mut replies) = batch.finish();
-    let unknown =
-        |e: io::Error, n: usize| io::Error::new(e.kind(), format!("{e}, unknown outcomes = {n}"));
-    socket
-        .write_all(bytes)
-        .map_err(|e| unknown(e, replies.pending()))?;
-    let mut rejected = false;
-    while replies.pending() > 0 {
-        let mut byte = [0];
-        socket
-            .read_exact(&mut byte)
-            .map_err(|e| unknown(e, replies.pending()))?;
-        rejected |= replies
-            .accept(byte[0])
-            .map_err(|e| unknown(invalid(e), replies.pending()))?
-            == Ack::Rejected;
-    }
-    if rejected {
-        return Err(io::Error::other("publication rejected"));
-    }
-    Ok(())
-}
+use support::{Reader, invalid, publish};
 
 struct Client<'a> {
     name: &'static str,

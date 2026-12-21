@@ -1,181 +1,74 @@
-# Single-writer TCP broker
+# Hermes broker
 
-Run from the workspace root on Linux. Use a trusted network. Traffic is
-plaintext and unauthenticated. A successful acknowledgement means the
-mutation was accepted in RAM. Stopping the process loses all state.
+`hermes-broker` implements the wire protocol on top of a single-writer
+[topic](../hermes-core/TOPIC.md). It is `no_std` and uses no allocator,
+unsafe code, sockets, clock reads or runtime. The [Linux host](../hermes-linux)
+uses it as its only runtime dependency.
 
-```sh
-cargo run --release --bin hermes-broker
-```
-
-The broker uses the [Hermes wire format](../hermes-client/README.md#wire-format). Publish on
-`127.0.0.1:7700` and subscribe on `127.0.0.1:7701`. Set `--publish IP:PORT`
-and `--subscribe IP:PORT` to change the listeners. Port zero selects a free
-port. The broker prints both addresses on stderr.
-
-The [demo](examples/demo.rs) runs this same broker on ephemeral ports with
-one publisher and two subscribers. Run `cargo run -p hermes-broker --example demo`
-to check the full exchange. To embed the broker, `hermes_broker::serve`
-takes two bound listeners, `&mut Topic` and a shutdown predicate. The caller
-keeps the topic after shutdown or an error. See the [broker contract](SPEC.md).
-It uses the default I/O limits. The CLI also offers startup configuration.
-
-## Recovering without reconnecting
-
-All broker subscribers must understand Resync. There is no negotiation.
-Upgrade older readers before switching brokers. In two terminals, start
-the broker and the [example reader](examples/resync.rs).
+Run the [in-memory example](examples/memory.rs) with a real client, fragmented
+input, short writes and explicit expiry.
 
 ```sh
-cargo run --release --bin hermes-broker
-cargo run --release -p hermes-broker --example resync
+cargo run -p hermes-broker --example memory
 ```
 
-When a live reader loses its place, the broker finishes any partially
-sent frame, sends Resync, and stages a replacement snapshot on the same TCP
-connection. Resync is tag 4 followed by 24 zero bytes. Publishers cannot
-send it. The core decoder returns `Frame::Resync`. A worker returns the socket to the writer while
-keeping its connection slot. Recovery never clears the source log.
+## Embedding
 
-For example, if the client last saw sequence 101 and missed a deletion,
-a recovery might look like this.
+Keep one `Topic` and one state object per admitted connection. The host
+maps those objects to its own handles. Dropping a connection drops only
+that session. The host owns admission limits, scheduling, clocks and the
+shutdown deadline. Use fixed-length buffers such as `&mut [u8]` or `Vec<u8>`.
+Serialize mutations and call `topic.advance(unix_seconds)` even when idle.
 
-```text
-Put(101) → Resync → Put(97) → Put(105) → Ready(106) → Put(107)
-```
+### Publishers
 
-At Resync, start an empty private map. Keep using the same stream validator so
-it can reject a replacement head below the last live sequence. Continue
-expiring keys in the previous visible map. It may be stale until Ready.
-At Ready, replace the whole visible map, including removal of any keys
-absent from the replacement. Then enforce consecutive live sequences again.
-The example uses the default frame limit and assumes a trusted source.
+1. Give `Publisher::new` an input buffer, a reply buffer and a maximum frame
+   size. The input must fit one maximum frame. Reserve at least
+   `input.len() / HEADER` reply bytes.
+2. Read into `input()` and call `received(&mut topic, n)` exactly once with
+   the number of bytes received. This applies complete commands, saves an
+   incomplete suffix and queues one reply per command in order. Byte 0 means
+   accepted in RAM and byte 1 means rejected without mutation.
+3. Write from `pending()` and report accepted bytes with `written(n)`.
+   Input stays disabled until all replies drain. On `InvalidCommand`, drain
+   replies for the valid prefix and close. A lost reply leaves the outcome
+   unknown. Never replay a command to recover its reply.
 
-Readers that finish Resync wait for older snapshot users to finish.
-The writer captures a fresh snapshot for the waiting group. A second loss within 30 seconds,
-overrun during snapshot delivery, allocation failure, stalled output or
-a socket error can still require reconnecting. Allow one frame of scratch
-space on the writer and up to one unsent frame suffix plus a Resync header
-per recovering socket. Recovery adds frame parsing and copying on the host.
+### Subscribers
 
-## Outbound workers
+1. Begin a shared `Snapshot` and reserve `topic.ready_bound()` bytes for it.
+   Call `step` with the same growing buffer and a positive work budget until
+   ready. Keep the staged prefix intact. A short buffer may need to grow to
+   fit an entire preloaded frame. Keep checking `snapshot.check(&topic)`
+   while the image is cached. Discard a lagged image and close its joiners.
+2. Give each `Subscriber` a buffer of at least the largest live frame plus
+   `HEADER` bytes for recovery. Offer the same `snapshot.image(&bytes)` to
+   all its joiners. They may read a staged prefix before the build finishes.
+3. Use `has_pending` to decide whether to request write readiness. Send a
+   prefix of `pending` and call `written(n)` only for bytes accepted. After
+   Ready drains, the subscriber follows the live stream independently.
+   Pass `None` for the image when live. The returned bytes borrow no topic
+   storage, so a host can publish while a write is in flight.
+4. On live `TopicError::Lagged`, settle any outstanding write count first.
+   Call `resync()` to finish any started frame and send Resync. Once
+   `waiting()` is true, call `rejoin()` and supply a **fresh** snapshot
+   captured after the loss. Never substitute an older cached Ready.
+   Disconnect if recovery cannot be completed.
 
-The default worker runs inline on the writer thread. With `--io-workers N`
-for N ≥ 2, the writer starts N dedicated outbound threads. Both schedules
-use the same queues, delivery loop and recovery rules. Zero is invalid.
+For shared live delivery, `continuation()` gives a cursor after all staged
+bytes drain. A worker can take over at that boundary. Use `stage` on a copy
+of the cursor, commit it once the batch is queued, and retain the bytes
+through short writes. `Subscriber::recover` takes the batch and offset of a
+lagging worker peer. Connections, snapshots and cursors belong to one topic
+lifetime. Preserve that association across every handoff.
 
-To run one writer and four outbound threads, use
+### Transport failures
 
-```sh
-cargo run --release --bin hermes-broker -- --io-workers 4 --subscribers 1000
-```
+Only report confirmed byte counts. On a retryable failure leave the
+operation pending. If cancellation leaves the count unknown, close the
+connection. On shutdown stop admission and new reads before draining
+queued replies. The [Linux host contract](../hermes-linux/SPEC.md) gives
+one concrete policy for retries, timeouts, worker queues and shutdown.
 
-The writer still owns all mutations, expiry, snapshot construction and
-catch-up. Once a socket has sent Ready and caught up to the ring head, the
-writer hands it to a worker. Handoffs and live chunks enter the same FIFO,
-so a new socket skips previously queued data. A busy handoff queue leaves
-the socket on the writer until it can transfer at a later boundary.
-
-The writer tracks the first unqueued ring byte for each worker. Workers
-ready at the same position share one immutable `Arc<Vec<u8>>` batch.
-A worker catching up from a different position may need a separate copy.
-Each socket holds its own position in the worker's bounded history.
-
-Each worker accepts one live batch at a time. When at least one peer has
-sent through the batch, the worker can take another. Slower peers can
-catch up with vectored writes across several retained batches. A full
-FIFO or busy worker leaves the next bytes in the ring. While bytes are
-waiting, the writer polls for at most 1 ms so it retries even if no more
-publications arrive. The writer never waits for an outbound send.
-
-A reader that falls out of its worker's history resyncs individually.
-If a worker's unqueued bytes have already been overwritten in the ring,
-only that worker's group needs a new snapshot. The log and publisher
-acknowledgements remain independent of subscriber delivery.
-
-## Scheduling
-
-One writer owns one topic. The broker [uses Linux `poll`](benchmarks/README.md#why-the-broker-uses-poll)
-because each broadcast needs every live socket. Edge-triggered epoll saved
-idle CPU but showed no consistent advantage during active fanout.
-
-Each thread visits its connections once per turn, so scanning costs grow with
-connection count, including idle connections. Sockets request write readiness
-only while bytes are pending. A turn performs the following work.
-
-1. Advance expiry and send pending subscriber data before reusing ring space.
-2. Flush pending publisher replies or read one batch per ready publisher.
-   Apply complete frames in order and retain any unfinished frame.
-3. Queue live batches and run the inline worker if present.
-4. Drop stale snapshot continuations and accept up to 32 connections per
-   listener. Refuse excess connections. A failed snapshot reservation closes
-   the new connection and leaves the topic and live readers intact.
-5. Stage one shared snapshot chunk. While building, poll without sleeping.
-   Otherwise the wait lasts at most 100 ms so idle timeouts still run.
-
-A publisher with outstanding replies waits for them to drain before another
-read. On malformed input the broker drains replies for the valid prefix
-before closing, provided the connection still permits writes.
-Publishers time out after 60 seconds without progress. A subscriber
-that stalls for 30 seconds with pending data must
-reconnect and rebuild from an empty view. A completed snapshot may be
-reused while its continuation is retained, so a reconnect can see an earlier
-Ready followed by live updates.
-
-SIGINT and SIGTERM stop admission and new reads. The broker closes subscribers
-and allows up to five seconds to flush queued acknowledgements to TCP.
-A missing acknowledgement leaves the outcome unknown.
-
-## Sizing
-
-All sizes below are decimal byte counts. Connection and slot limits are counts.
-
-| Option | Default | Purpose |
-| --- | ---: | --- |
-| `--io-workers` | 1 | Outbound workers, from one to the subscriber limit |
-| `--io-queue` | 64 | FIFO capacity in messages and history capacity in chunks per worker |
-| `--slots` | 100000 | Maximum live keys |
-| `--arena` | 67108864 | Key and value storage |
-| `--ring` | 16777216 | Encoded live history |
-| `--frame` | 65536 | Largest publication including the 25-byte header |
-| `--publishers` | 32 | Concurrent publishing sockets |
-| `--subscribers` | 512 | Concurrent subscribing sockets |
-| `--receive` | 262144 | Buffer per connected publisher |
-| `--budget` | 131072 | Maximum bytes per publisher read or subscriber write per turn |
-
-The largest frame must fit the ring and receive buffer. Its payload must
-fit the arena. Each publisher also reserves one reply byte per minimum
-frame in its receive buffer. A join can reserve an additional arena plus
-ring plus 25 bytes per live key and one Ready header. Allow space for the
-slot table, connection metadata and kernel buffers as well.
-
-The shared pool reserves space for
-`1 + workers × (queue + 1)` chunks at startup. Each holds up to
-`min(ring, max(frame, budget))` bytes. This covers disjoint histories,
-one outstanding data batch per worker and one writable buffer even when
-a worker stalls. Four workers at the defaults reserve about 33 MiB for
-payloads in addition to the ring. Buffers can be reused only when the
-writer owns the last reference. Also allow for thread stacks, kernel
-socket memory and queue metadata.
-
-A budget smaller than a frame splits I/O across turns. A completed frame
-still applies atomically. Storage compaction, expiry and processing a batch
-can affect latency. The byte budget provides no wall-clock guarantee.
-
-## Loopback benchmark
-
-```sh
-cargo build --release --bin hermes-broker
-python3 hermes-broker/examples/broker_load.py
-```
-
-The script starts fresh brokers on ephemeral ports. It compares 64,000 puts
-with zero and four live readers, then publishes during an initial join and
-a reconnect after loading 8,192 keys. Values are 1 KiB. Each latency sample
-covers sending 64 puts through receiving all 64 acknowledgements. The fanout
-rate includes draining the readers. The join runs stop at Ready and can
-have few samples. These measurements include Python client and loopback
-overhead. Use them for local comparisons.
-
-For validated live delivery, CPU measurements, stalled readers and reconnect
-bursts, see the [Rust scaling benchmark and results](benchmarks/README.md).
+The [deterministic tests](tests/flows.rs) exercise fragmentation, malformed
+suffixes, capacity rejection, shared joins, lag, recovery offsets and wrap.

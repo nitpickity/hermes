@@ -1,7 +1,6 @@
 //! Single-topic Linux TCP broker with one writer and outbound workers.
 mod linux;
 mod recovery;
-pub(crate) use recovery::Recovery;
 mod workers;
 use super::*;
 use linux::{Interest, READ, WRITE};
@@ -210,38 +209,20 @@ fn serve_with_poll(
     incoming.set_nonblocking(true)?;
     outgoing.set_nonblocking(true)?;
     let mut workers = workers::Workers::start(limits)?;
-    let mut scratch = Vec::new();
-    scratch.try_reserve_exact(limits.frame)?;
     let mut snapshot: Option<SharedSnapshot> = None;
     let mut retry: [Option<Instant>; 2] = [None, None];
-    let mut draining = None;
     let mut retry_delivery = false;
     let mut worker_timeout = 100;
-    loop {
-        if !running() && draining.is_none() {
-            draining = Some(Instant::now());
-            clients.clear();
-            snapshot = None;
-        }
-        if let Some(start) = draining {
-            writers.retain(|w| !w.ack.is_empty());
-            if writers.is_empty() {
-                return Ok(());
-            }
-            if start.elapsed() >= Duration::from_secs(5) {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-        }
-        if draining.is_none() {
-            workers.reclaim(&mut clients);
-            recovery::rejoin(&mut clients, &mut snapshot, topic);
-        }
+    while running() {
+        workers.reclaim(&mut clients);
+        recovery::rejoin(&mut clients, &mut snapshot, topic);
+        // Transfer caught-up sockets before polling so the writer and inline
+        // worker cannot both spend the same socket's budget this turn.
+        workers.handoff(&mut clients, topic);
         set.clear();
         for (listener, failed) in [&incoming, &outgoing].into_iter().zip(retry.iter_mut()) {
             let mut item = watch(listener, READ);
-            if draining.is_some()
-                || failed.is_some_and(|t| t.elapsed() < Duration::from_millis(100))
-            {
+            if failed.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
                 item.fd = -1;
             } else {
                 *failed = None;
@@ -251,21 +232,20 @@ fn serve_with_poll(
         // Keep the poll order stable through dispatch. Serve readers before
         // new writes can overwrite pending ring bytes. Admit new sockets last.
         clients.retain_mut(|c| {
-            let pending = match &c.position {
-                Position::Resync => c.has_tail(),
-                Position::Snapshot(offset) => snapshot.as_ref().is_some_and(|s| *offset < s.used),
-                Position::Live(reader) => match topic.pending(reader) {
-                    Ok(bytes) => c.has_tail() || !bytes.is_empty(),
-                    Err(TopicError::Lagged) => {
-                        if c.restart(&[], 0).is_err() {
-                            return false;
-                        }
-                        true
+            let pending = match c
+                .state
+                .has_pending(topic, snapshot.as_ref().map(|s| &s.state))
+            {
+                Ok(pending) => pending,
+                Err(hermes_broker::Error::Topic(TopicError::Lagged)) if !c.state.joining() => {
+                    if c.restart().is_err() {
+                        return false;
                     }
-                    Err(_) => return false,
-                },
+                    true
+                }
+                Err(_) => return false,
             };
-            if !pending && !matches!(c.position, Position::Resync) {
+            if !pending && !c.state.waiting() {
                 c.progress = Instant::now();
             } else if c.progress.elapsed() > Duration::from_secs(30) {
                 return false;
@@ -280,13 +260,15 @@ fn serve_with_poll(
             }
             set.push(watch(
                 &w.socket,
-                if w.ack.is_empty() { READ } else { WRITE },
+                if w.state.pending().is_empty() {
+                    READ
+                } else {
+                    WRITE
+                },
             ));
             true
         });
-        let building = snapshot
-            .as_ref()
-            .is_some_and(|s| !s.subscription.is_ready());
+        let building = snapshot.as_ref().is_some_and(|s| !s.state.is_ready());
         // Retry a full FIFO even if the publisher stops after the last batch.
         let timeout = if building {
             0
@@ -295,41 +277,29 @@ fn serve_with_poll(
         } else {
             100
         };
-        if let Err(e) = poll(&mut set, timeout.min(worker_timeout)) {
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            if matches!(
-                e.kind(),
-                io::ErrorKind::OutOfMemory | io::ErrorKind::WouldBlock
-            ) {
-                // A transient kernel resource shortage must not drop the topic.
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            return Err(e);
-        }
-        if draining.is_none() && !running() {
+        if !poll_ready(&mut poll, &mut set, timeout.min(worker_timeout))? {
             continue;
         }
+        if !running() {
+            break;
+        }
         match topic.advance(now()) {
-            Ok(()) | Err(hermes_core::Error::TimeReversed) => {}
+            Ok(()) | Err(hermes_broker::StorageError::TimeReversed) => {}
             Err(e) => return Err(io::Error::other(format!("advance failed: {e:?}"))),
         }
         let mut reads = set[2..boundary].iter();
         clients.retain_mut(|c| {
             match reads.next().map(|p| p.ready) {
                 Some(0) => true,
-                Some(WRITE) => {
-                    keep(c.write_resumable(topic, snapshot.as_ref(), limits.budget, &mut scratch))
-                }
+                Some(WRITE) => keep(c.write_resumable(
+                    topic,
+                    snapshot.as_ref(),
+                    limits.budget.min(SNAPSHOT_CHUNK),
+                )),
                 // Subscribers never send bytes. Input, hangup or error ends the stream.
                 _ => false,
             }
         });
-        if draining.is_none() {
-            workers.handoff(&mut clients, topic);
-        }
         let mut writes = set[boundary..].iter();
         writers.retain_mut(|w| {
             let Some(event) = writes.next() else {
@@ -339,17 +309,15 @@ fn serve_with_poll(
                 return true;
             }
             // An error or hangup alone is not permission to read a command.
-            event.ready & event.events != 0 && w.service(topic, limits.frame, limits.budget)
+            event.ready & event.events != 0 && w.service(topic, limits.budget)
         });
         retry_delivery = workers.distribute(topic);
         worker_timeout = workers.pump();
         if let Some(image) = &snapshot {
-            if topic.has_pending(&image.subscription).is_err() {
+            if image.state.check(topic).is_err() {
                 discard_snapshot(&mut clients, &mut snapshot);
             } else if image.created.elapsed() >= Duration::from_secs(30)
-                && !clients
-                    .iter()
-                    .any(|c| matches!(c.position, Position::Snapshot(_)))
+                && !clients.iter().any(|c| c.state.joining())
             {
                 snapshot = None;
             }
@@ -363,7 +331,7 @@ fn serve_with_poll(
         if set[0].ready & READ != 0 {
             admit(&incoming, &mut retry[0], |socket| {
                 if writers.len() < limits.publishers
-                    && let Ok(w) = Publisher::new(socket, limits.receive)
+                    && let Ok(w) = Publisher::new(socket, limits.receive, limits.frame)
                 {
                     writers.push(w)
                 }
@@ -386,16 +354,74 @@ fn serve_with_poll(
                         }
                     }
                 }
-                clients.push(Subscriber::new(socket, Position::Snapshot(0)));
+                if let Ok(c) = Subscriber::new(socket, limits.frame) {
+                    clients.push(c);
+                }
             });
         }
         if let Some(image) = &mut snapshot
-            && !image.subscription.is_ready()
+            && !image.state.is_ready()
             && image.step(topic).is_err()
         {
             discard_snapshot(&mut clients, &mut snapshot);
         }
     }
+    let stopped = Instant::now();
+    drop(incoming);
+    drop(outgoing);
+    drop(clients);
+    drop(snapshot);
+    drain_replies(writers, set, poll, || stopped.elapsed())
+}
+
+// A failed poll never supplies usable readiness bits.
+fn poll_ready(
+    poll: &mut impl FnMut(&mut [Interest], i32) -> io::Result<()>,
+    set: &mut [Interest],
+    timeout: i32,
+) -> io::Result<bool> {
+    match poll(set, timeout) {
+        Ok(()) => Ok(true),
+        Err(e) => match e.kind() {
+            io::ErrorKind::Interrupted => Ok(false),
+            io::ErrorKind::OutOfMemory | io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+                Ok(false)
+            }
+            _ => Err(e),
+        },
+    }
+}
+
+// Shutdown is terminal. Only the drain deadline applies, regardless of
+// publisher age. No topic or listeners are needed to finish queued replies.
+fn drain_replies(
+    mut writers: Vec<Publisher>,
+    mut set: Vec<Interest>,
+    mut poll: impl FnMut(&mut [Interest], i32) -> io::Result<()>,
+    elapsed: impl Fn() -> Duration,
+) -> io::Result<()> {
+    writers.retain(|w| !w.state.pending().is_empty());
+    while !writers.is_empty() {
+        if elapsed() >= Duration::from_secs(5) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        set.clear();
+        set.extend(writers.iter().map(|w| watch(&w.socket, WRITE)));
+        if !poll_ready(&mut poll, &mut set, 100)? {
+            continue;
+        }
+        if elapsed() >= Duration::from_secs(5) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let mut events = set.iter();
+        writers.retain_mut(|w| match events.next().map(|event| event.ready) {
+            Some(0) => true,
+            Some(bits) if bits & WRITE != 0 => keep(w.flush_ack()) && !w.state.pending().is_empty(),
+            _ => false,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -548,47 +574,176 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_drains_batched_accept_and_rejection() {
+    fn stop_after_poll_discards_ready_commands_even_if_signal_is_consumed() {
         let incoming = TcpListener::bind("127.0.0.1:0").unwrap();
         let outgoing = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut writer = TcpStream::connect(incoming.local_addr().unwrap()).unwrap();
-        writer
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
         let mut slots = [Slot::default()];
         let mut arena = [0; 2];
         let mut ring = [0; HEADER + 2];
         let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
-        let mut batch = Vec::new();
-        for key in [b"a", b"b"] {
-            let frame = Frame::Put(Entry {
-                key,
-                value: b"v",
-                seq: 0,
-                expires_at: u64::MAX,
-            });
-            for part in frame.encode(&mut [0; HEADER]).unwrap() {
-                batch.extend(part);
+        topic.put(b"k", b"v", u64::MAX).unwrap();
+        let delete = Frame::Delete { seq: 0, key: b"k" };
+        writer
+            .write_all(&delete.encode(&mut [0; HEADER]).unwrap().concat())
+            .unwrap();
+
+        let stop = std::cell::Cell::new(false);
+        let mut polls = 0;
+        serve_with_poll(
+            incoming,
+            outgoing,
+            &mut topic,
+            &Limits::tiny(),
+            || !stop.replace(false),
+            |set, _| {
+                polls += 1;
+                match polls {
+                    1 => set[0].ready = READ,
+                    2 => {
+                        set[2].ready = READ;
+                        stop.set(true);
+                    }
+                    _ => panic!("resumed polling after stop"),
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(polls, 2);
+        let mut sub = topic.subscribe();
+        let mut bytes = [0; HEADER + 2];
+        assert_eq!(topic.read(&mut sub, &mut bytes), Ok(bytes.len()));
+        assert!(matches!(
+            Frame::decode(&bytes),
+            Ok(Some((Frame::Put(Entry { key: b"k", .. }), [])))
+        ));
+    }
+
+    #[test]
+    fn old_replies_get_the_full_drain_window_or_report_timeout() {
+        for writable in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let mut writer =
+                Publisher::new(listener.accept().unwrap().0, 2 * (HEADER + 1), HEADER + 1).unwrap();
+            let mut slots = [Slot::default()];
+            let mut arena = [0];
+            let mut ring = [0; HEADER + 1];
+            let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
+            for (buf, key) in writer
+                .state
+                .input()
+                .chunks_mut(HEADER + 1)
+                .zip([b"a", b"b"])
+            {
+                Frame::Put(Entry {
+                    seq: 0,
+                    key,
+                    value: b"",
+                    expires_at: 1,
+                })
+                .encode_into(buf)
+                .unwrap();
+            }
+            writer.state.received(&mut topic, 2 * (HEADER + 1)).unwrap();
+            writer.last -= Duration::from_secs(59);
+            let seconds = std::cell::Cell::new(0);
+            let result = drain_replies(
+                vec![writer],
+                Vec::with_capacity(1),
+                |set, _| {
+                    assert_eq!(set[0].events, WRITE);
+                    seconds.set(seconds.get() + 1);
+                    assert!(seconds.get() <= 5);
+                    if writable && seconds.get() >= 2 {
+                        set[0].ready = WRITE;
+                    }
+                    Ok(())
+                },
+                || Duration::from_secs(seconds.get()),
+            );
+            if writable {
+                result.unwrap();
+                let mut replies = Vec::new();
+                socket.read_to_end(&mut replies).unwrap();
+                assert_eq!(replies, [0, 1]);
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+                assert_eq!(seconds.get(), 5);
             }
         }
-        writer.write_all(&batch).unwrap();
+    }
+
+    #[test]
+    fn ready_spends_the_turn_budget_before_shutdown_drains_the_publish_reply() {
+        let incoming = TcpListener::bind("127.0.0.1:0").unwrap();
+        let outgoing = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut writer = TcpStream::connect(incoming.local_addr().unwrap()).unwrap();
+        let mut reader = TcpStream::connect(outgoing.local_addr().unwrap()).unwrap();
+        let mut slots = [Slot::default()];
+        let mut arena = [0; 2];
+        let mut ring = [0; HEADER + 2];
+        let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
+        let put = Frame::Put(Entry {
+            seq: 0,
+            key: b"",
+            value: b"",
+            expires_at: u64::MAX,
+        });
+        let command = put.encode(&mut [0; HEADER]).unwrap().concat();
+        writer.write_all(&command[..HEADER - 1]).unwrap();
         let limits = Limits {
-            slots: 1,
-            arena: 2,
-            receive: batch.len(),
-            budget: batch.len(),
+            budget: HEADER,
             ..Limits::tiny()
         };
-        // One turn to accept and one to read, then stop before flushing.
-        let calls = std::cell::Cell::new(0);
-        serve_ready(incoming, outgoing, &mut topic, &limits, || {
-            calls.set(calls.get() + 1);
-            calls.get() <= 4
-        })
+        let stop = std::cell::Cell::new(false);
+        let mut sent = false;
+        let start = Instant::now();
+        serve_with_poll(
+            incoming,
+            outgoing,
+            &mut topic,
+            &limits,
+            || !stop.replace(false),
+            |set, timeout| {
+                assert!(start.elapsed() < Duration::from_secs(3));
+                if set.len() == 2 {
+                    set[0].ready = READ;
+                    set[1].ready = READ;
+                    return Ok(());
+                }
+                if !sent {
+                    // Drain the partial command with Ready withheld, then
+                    // release Ready and the last byte in the same turn.
+                    linux::wait(&mut set[3..], 0)?;
+                    if set[3].ready != 0 {
+                        return Ok(());
+                    }
+                    writer.write_all(&command[HEADER - 1..])?;
+                    sent = true;
+                    linux::wait(&mut set[3..], 1000)?;
+                    assert_eq!(set[3].ready, READ);
+                    set[2].ready = WRITE;
+                    return Ok(());
+                }
+                if set.len() > 1 && set.last().unwrap().events == WRITE {
+                    stop.set(true);
+                    return Ok(());
+                }
+                linux::wait(set, timeout)
+            },
+        )
         .unwrap();
-        let mut ack = Vec::new();
-        writer.read_to_end(&mut ack).unwrap();
-        assert_eq!(ack, [0, 1]);
+        let mut replies = Vec::new();
+        writer.read_to_end(&mut replies).unwrap();
+        assert_eq!(replies, [0]);
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(
+            Frame::decode(&bytes),
+            Ok(Some((Frame::Ready { head: 0 }, &[][..])))
+        );
     }
 
     #[test]

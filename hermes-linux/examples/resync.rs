@@ -1,5 +1,6 @@
 //! Follow a trusted broker with the default slot, arena and frame limits.
-mod support;
+#[path = "../../hermes-client/examples/support/mod.rs"]
+pub mod support;
 use hermes_client::Subscriber;
 use hermes_core::Slot;
 use std::{io, net::TcpStream, time::Duration};

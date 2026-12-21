@@ -3,12 +3,49 @@
 `hermes-client` is a Sans-I/O Rust library. It uses `no_std`, borrows its
 storage and depends only on [hermes-core](../hermes-core/README.md).
 The host supplies transport, framing via `Frame::decode` and Unix time.
-See the [client contract](SPEC.md), [TCP adapter](../hermes-broker/examples/support/mod.rs) and
-[complete demo](../hermes-broker/examples/demo.rs).
+See the [client contract](SPEC.md) and [blocking TCP adapter](examples/support/mod.rs).
+
+## Try TCP
+
+Run the broker and [client](examples/tcp.rs) in separate terminals on a
+trusted machine. From the workspace root, start the broker on Linux.
 
 ```sh
-cargo run -p hermes-broker --example demo
+cargo run --release --bin hermes-broker
 ```
+
+In another terminal, watch a key.
+
+```sh
+cargo run -p hermes-client --example tcp -- watch sensor
+```
+
+In a third terminal, change its value.
+
+```sh
+cargo run -p hermes-client --example tcp -- put sensor 21
+cargo run -p hermes-client --example tcp -- put sensor 22
+cargo run -p hermes-client --example tcp -- delete sensor
+```
+
+Puts expire after 60 seconds. Append `HOST:PORT` to override the default
+publisher address `127.0.0.1:7700` or subscriber address `127.0.0.1:7701`.
+The watcher receives the entire topic and prints the selected key's
+current value after Ready and when it changes. One read can combine several
+updates. It handles Resync on the same connection. On disconnect, restart
+the watcher to build a fresh view.
+
+The example assumes 64 KiB frames and two views of 100,000 slots and 64 MiB
+each. Adjust these for larger topics or expiry overlap. The adapter keeps
+partial frames across reads and advances expiry during idle timeouts.
+
+For a [self-contained demo](../hermes-linux/examples/demo.rs) with two readers, run
+
+```sh
+cargo run -p hermes-linux --example demo
+```
+
+## Client API
 
 - **Publisher.** Construct `Batch` with a byte slice. Append puts and
   deletes. A command that exceeds the remaining space leaves the batch
@@ -42,7 +79,7 @@ tag:u8  sequence:u64  expires_at:u64  key_len:u32  value_len:u32  key  value
 | 3 | Ready | Sequence is the snapshot head. Expiry and both lengths are zero. |
 | 4 | Resync | Subscriber only. All 24 bytes after the tag are zero. |
 
-The Linux broker uses [in-stream recovery](../hermes-broker/README.md#recovering-without-reconnecting).
+The Linux broker uses [in-stream recovery](../hermes-linux/README.md#recovering-without-reconnecting).
 
 ## Publish
 

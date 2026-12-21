@@ -9,7 +9,7 @@ Keep `no_std`, caller-owned buffers, no allocation, no unsafe code and no extern
 - [x] Implement [rolling snapshots, replay and live delivery](hermes-core/TOPIC.md).
 - [x] Review the public API. Keep delivery phases private. Stream current values, `Ready` and live updates through one subscription.
 - [x] Test convergence, lag recovery and clock skew with [deterministic simulations](hermes-core/tests/simulation.rs).
-- [x] Provide a [TCP demo](hermes-broker/examples/demo.rs) with shared snapshots.
+- [x] Provide a [TCP demo](hermes-linux/examples/demo.rs) with shared snapshots.
 - [x] Force snapshot allocation failure in the broker with a live reader and an active publisher. Reject the new join. Verify acknowledged data, continued delivery and a successful retry.
 
 ## Optional persistence
@@ -54,17 +54,18 @@ Keep compression outside `hermes-core`. Use raw transport as the baseline.
 
 ## Production broker
 
-Keep one shard and one writer. The [demo](hermes-broker/examples/demo.rs) runs the broker and two subscribers.
+Keep one shard and one writer. The [demo](hermes-linux/examples/demo.rs) runs the broker and two subscribers.
 
+- [x] Extract the [Sans-I/O broker](hermes-broker/README.md) and drive it from the [Linux host](hermes-linux/README.md).
 - [x] Set frame, ring, arena and slot limits at startup. Reject inconsistent limits and overflow before accepting writes.
 - [x] Separate connection limits, receive buffer size and per-turn work budgets.
 - [x] Use non-blocking I/O. Bound pending work and isolate stalled or failed connections.
 - [x] Run the same outbound worker inline or on dedicated threads. Share immutable batches.
 - [x] Recover lagged live readers with `Resync`, a fresh snapshot and `Ready` on the same connection.
-- [x] Measure publication rate, acknowledgement latency and fanout on [loopback](hermes-broker/benchmarks/README.md).
+- [x] Measure publication rate, acknowledgement latency and fanout on [loopback](hermes-linux/benchmarks/README.md).
 - [ ] Measure reader lag and snapshot retries under sustained load.
 - [x] Test graceful shutdown with outstanding acknowledgements.
-- [x] Write the [broker contract](hermes-broker/SPEC.md). Keep the caller’s topic on I/O failure and preserve valid replies before malformed input.
+- [x] Write the [broker contract](hermes-linux/SPEC.md). Keep the caller’s topic on I/O failure and preserve valid replies before malformed input.
 - [x] Inject poll and socket failures and enumerate short writes, frame cuts and history wrap positions.
 - [x] Enumerate short inline worker schedules after handoff. Check admission counts and byte delivery through loss and return.
 - [ ] Extend bounded schedule checks to concurrent worker interleavings and shutdown.
@@ -72,7 +73,17 @@ Keep one shard and one writer. The [demo](hermes-broker/examples/demo.rs) runs t
 ## Before core publication
 
 - [ ] Verify frame decoding on a 32-bit target. Check declared sizes at and above `isize::MAX`, including totals above `usize::MAX`.
-- [ ] Prove that public log operations preserve the [storage invariants](SPEC.md#storage-invariants) and cannot panic. Record supported targets and assumptions.
+
+### Formal verification
+
+The first proof target is the public log API in `hermes-core`. The
+[structural tests](hermes-core/src/log/tests.rs) and [reference model](hermes-core/tests/storage.rs)
+provide bounded evidence. The following proof obligations remain open.
+
+- [ ] State the supported target widths and assumptions about caller storage and time.
+- [ ] Show that initialization establishes the [storage invariants](SPEC.md#storage-invariants), including when reusing buffers.
+- [ ] Show that each successful mutation preserves those invariants and that rejected operations leave the observable state unchanged.
+- [ ] Use the invariants to prove that public log operations cannot panic, including at capacity and sequence limits.
 
 ## Deferred scaling
 

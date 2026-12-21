@@ -1,0 +1,69 @@
+//! One topic, publisher and subscriber. No sockets, clocks or runtime.
+use hermes_broker::{Error, HEADER, Publisher, Slot, Snapshot, Subscriber, Topic};
+use hermes_client::{Ack, Batch, Subscriber as Client};
+use hermes_core::Frame;
+
+fn main() -> Result<(), Error> {
+    let mut slots = [Slot::default(); 2];
+    let mut arena = [0; 64];
+    let mut history = [0; 128];
+    let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0)?;
+
+    let mut input = [0; 128];
+    let mut replies = [0; 128 / HEADER];
+    let mut publisher = Publisher::new(&mut input[..], &mut replies[..], 64)?;
+    let mut storage = [0; 64 + HEADER];
+    let mut reader = Subscriber::new(&mut storage[..])?;
+
+    // Build an empty initial view. All joining readers can borrow this prefix.
+    let mut snapshot = Snapshot::new(&topic);
+    let mut bytes = [0; 256];
+    while !snapshot.is_ready() {
+        snapshot.step(&topic, &mut bytes, 16)?;
+    }
+    let initial = reader.pending(&topic, Some(snapshot.image(&bytes)?))?;
+    let mut client_slots = [Slot::default(); 4];
+    let mut client_bytes = [0; 128];
+    let mut client = Client::new(&mut client_slots, &mut client_bytes, 0).unwrap();
+    let (ready, rest) = Frame::decode(initial).unwrap().unwrap();
+    assert!(rest.is_empty());
+    client.apply(ready).unwrap();
+    assert!(client.is_live());
+    reader.written(HEADER)?;
+
+    // Simulate two reads of one client command.
+    let mut buf = [0; 64];
+    let mut batch = Batch::new(&mut buf);
+    batch.put(b"sensor", b"21", 60).unwrap();
+    let (command, mut acks) = batch.finish();
+    for part in command.chunks(HEADER) {
+        publisher.input()[..part.len()].copy_from_slice(part);
+        publisher.received(&mut topic, part.len())?;
+    }
+    assert_eq!(acks.accept(publisher.pending()[0]), Ok(Ack::Accepted));
+    publisher.written(1)?;
+
+    // The host can stop after any short write and resume on the next turn.
+    let mut delivered = Vec::new();
+    while reader.has_pending(&topic, None)? {
+        let data = reader.pending(&topic, None)?;
+        let n = data.len().min(7);
+        delivered.extend_from_slice(&data[..n]);
+        reader.written(n)?;
+    }
+    let (update, rest) = Frame::decode(&delivered).unwrap().unwrap();
+    assert!(rest.is_empty());
+    client.apply(update).unwrap();
+    assert_eq!(client.get(b"sensor"), Some(&b"21"[..]));
+    println!("sensor = 21 at head 1");
+    topic.advance(60).unwrap();
+    client.advance(60).unwrap();
+    assert!(client.is_empty());
+    assert!(!reader.has_pending(&topic, None)?);
+    Ok(())
+}
+
+#[test]
+fn round_trip() {
+    main().unwrap();
+}

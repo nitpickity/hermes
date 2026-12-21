@@ -1,11 +1,13 @@
 # Hermes
 
-Hermes is an in-memory message queue for the **latest value of each key**.
-A reader starts with a snapshot, then follows ordered changes.
+Hermes is an in-memory publish/subscribe system for the **latest value of
+each key**. A subscriber builds a complete view, then follows ordered changes.
+For example, a dashboard can reconnect and recover the latest reading from
+each sensor even if it missed intermediate readings.
 
-Use it when a reader can miss intermediate updates and recover by reading
-the current state. For example, a dashboard can reconnect and show the
-latest reading from each sensor.
+All three libraries are **`no_std`, allocation-free and free of unsafe code**.
+They have **zero external dependencies**. The host supplies storage, time and
+transport, so the same protocol runs in memory or over a network.
 
 ```text
 Writer       put A=1   put A=2   put B=3   delete A   put B=4
@@ -17,51 +19,73 @@ Reader       A=2   B=3   Ready(3)  →  delete A   B=4
              └──── snapshot ────┘     └── live ────┘
 ```
 
-## How it works
+## What Hermes guarantees
 
-- The [log](hermes-core/README.md) holds one live value per key. Writes
-  that exceed capacity fail without evicting other keys.
-- A bounded history buffer holds recent puts and deletes. A [rolling snapshot](hermes-core/TOPIC.md#rolling-snapshot)
-  scans the log in steps and replays changes made during the scan.
-- Each reader advances independently. If unread bytes fall out of history,
-  the reader starts again with an empty map and a fresh snapshot.
-- Values expire at absolute Unix deadlines. Each subscriber advances its own
-  clock, even when idle.
+- **Accepted data stays live** until replacement, deletion or expiry. A
+  rejected write changes neither the stored values nor the live stream.
+  Running out of space never evicts another key.
+- **`Ready(N)` marks a complete view through sequence N.** The next live
+  mutation must be `N + 1`. A reader can still have newer updates waiting
+  when it receives `Ready`.
+- **Readers never silently skip a gap.** On `Resync`, the client keeps the
+  last complete view readable while building a replacement privately. It
+  swaps views at the next `Ready`. If recovery fails, reconnect with an
+  empty subscriber.
+- **Expiry uses absolute Unix deadlines.** The host advances time even when
+  idle. Expiry sends no message. Readers with different clocks can disagree
+  about which values are still live.
 
-**Hermes is a work in progress.** Acknowledgements cover RAM only.
-Restarting the process loses the topic.
+Acknowledgements confirm acceptance in RAM. A missing reply leaves the
+outcome unknown. Restarting the Linux server loses the topic.
+
+## Libraries
+
+| Crate | Responsibility | Runtime dependencies |
+|---|---|---|
+| [hermes-core](hermes-core/README.md) | Bounded storage, expiry, ordered subscriptions and wire format | None |
+| [hermes-client](hermes-client/README.md) | Publisher batches, acknowledgement tracking and subscriber views | `hermes-core` |
+| [hermes-broker](hermes-broker/README.md) | Publisher and subscriber sessions, shared snapshots and recovery | `hermes-core` |
+
+The [Linux host](hermes-linux/README.md) adds TCP, allocation, clocks and
+scheduling. Its only runtime dependency is `hermes-broker`. A different host
+can use that same library with its own transport and runtime.
+
+## Correctness and verification
+
+The [storage contract](SPEC.md), [client contract](hermes-client/SPEC.md)
+and [Linux host contract](hermes-linux/SPEC.md) spell out the guarantees
+and their assumptions. Tests compare storage and subscriber behavior with
+independent reference models and exercise short writes, lag and recovery.
+
+The [formal verification plan](PLAN.md#formal-verification) targets the
+core storage invariants and freedom from panics. That proof is still open.
+The current tests cover bounded cases.
 
 ## Try it
 
-On Linux, run the [self-contained demo](hermes-broker/examples/demo.rs).
+Run the [socket-free broker and client](hermes-broker/examples/memory.rs) on any host.
+
+```sh
+cargo run -p hermes-broker --example memory
+```
+
+On Linux, run the [self-contained demo](hermes-linux/examples/demo.rs).
 It starts the broker, publishes a batch and follows the topic with two
 independent subscribers over loopback TCP.
 
 ```sh
-cargo run -p hermes-broker --example demo
+cargo run -p hermes-linux --example demo
 ```
 
 Both subscribers receive the latest value of `a`, then a live put and a
 delete. The demo checks both subscribers and exits.
 
-On Linux, start the [single-writer TCP broker](hermes-broker/README.md)
+On Linux, start the [single-writer TCP broker](hermes-linux/README.md)
 on loopback ports 7700 and 7701.
 
 ```sh
 cargo run --release --bin hermes-broker
 ```
-
-## Workspace
-
-| Crate | Role |
-|---|---|
-| [hermes-core](hermes-core/README.md) | Storage and Sans-I/O pub/sub. `no_std`, no allocation, no unsafe code, no dependencies. The caller supplies buffers and time. |
-| [hermes-client](hermes-client/README.md) | Bounded publisher batches, ordered replies and subscriber views. `no_std` with caller-owned storage. |
-| [hermes-broker](hermes-broker/README.md) | Linux TCP server, single writer, outbound workers, examples and benchmarks. |
-
-See the [storage contract](SPEC.md), [client contract](hermes-client/SPEC.md),
-[broker contract](hermes-broker/SPEC.md), [topic guide](hermes-core/TOPIC.md)
-and [wire format](hermes-client/README.md#wire-format).
 
 ## Check the workspace
 

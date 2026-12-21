@@ -1,4 +1,7 @@
-# Hermes broker contract
+# Hermes Linux host contract
+
+The [broker library](../hermes-broker/README.md) owns the protocol state
+for each connection. This host drives those sessions over TCP.
 
 One writer holds an exclusive borrow of one [topic](../hermes-core/TOPIC.md).
 Only the writer applies publisher commands or advances expiry. Outbound
@@ -53,14 +56,14 @@ and continues as if the subscriber were current.
 
 - A shared image contains the prefix through Ready. Only initialized
   bytes below `used` are eligible for writing. Each socket advances its
-  own offset by the successful write count. The socket takes a copy of
-  the continuation only after sending all bytes through Ready. If that
+  own offset by the successful write count. A subscriber can use its
+  continuation only after sending all bytes through Ready. If that
   continuation expires, discard the image and close dependent readers.
 - Live batches start and end at frame boundaries. Staging probes a copy
   of the subscription across wrapped history. It advances the real
-  position only through complete frames. A writer-side short write saves
-  the unsent part of the last started frame before advancing past it.
-  The saved bytes drain first. Failure to save them closes the socket.
+  position only through complete frames. A writer-side subscriber retains
+  staged bytes across short writes. On lag it keeps the suffix of the last
+  started frame and replaces unstarted frames with Resync.
 - The writer hands a socket to a worker only when caught up with no saved
   bytes. A worker's FIFO places each handoff between batches. A full
   queue transfers neither socket ownership nor byte progress. The writer
@@ -73,10 +76,13 @@ and continues as if the subscriber were current.
 - On loss of the worker's continuation, the writer clears its position
   and marks it lost. No further handoff is eligible until the worker has
   recovered or closed its peers and drained the obsolete queue.
-- After sending Resync, readers wait for previous image users to finish.
-  The writer then captures a fresh image for the waiting group. Writer
-  order establishes freshness independently of timestamps. A second loss
-  within 30 seconds or a stalled recovery may close the connection.
+- Recovery is best effort. While readers wait after Resync, live delivery
+  continues and new readers may join the current image within the subscriber
+  limit. Once no readers are using that image, the writer captures a fresh
+  one for the waiting group. Writer order establishes freshness independently
+  of timestamps. Overlapping joins can keep the image in use until a waiting
+  reader hits the 30-second stall timeout, even with no new publications.
+  A second loss within 30 seconds may also close the connection.
 
 These rules preserve the [client visibility contract](../hermes-client/SPEC.md).
 They do not guarantee that a slow reader will converge under ongoing load.
@@ -134,9 +140,10 @@ Run `cargo test --workspace --all-targets` with loopback TCP available.
 - [Writer tests](src/broker/mod.rs) inject failed waits with unusable
   readiness bits, verify the caller retains accepted state, and cover
   startup bounds, stalled clients and shutdown.
-- [Recovery tests](src/broker/recovery.rs) enumerate cut points in a
+- [Broker tests](../hermes-broker/tests/flows.rs) enumerate cut points in a
   three-frame batch and all 53 rotations and 54 buffer sizes of a two-frame
-  history. They also exercise stale cache replacement and live resumption.
+  history. [Recovery tests](src/broker/recovery.rs) exercise stale cache
+  replacement and live resumption on TCP.
 - [Worker tests](src/broker/workers.rs) enumerate all 1,024 five-action
   schedules of publish, distribute, pump and reclaim following a single
   inline handoff. They check admission counts after every action and the

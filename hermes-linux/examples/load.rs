@@ -1,5 +1,5 @@
-use hermes_broker::{MAX_FRAME, now, serve};
 use hermes_core::{Entry, Frame, HEADER, Log, Slot, StreamValidator, Topic};
+use hermes_linux::{MAX_FRAME, now, serve};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{

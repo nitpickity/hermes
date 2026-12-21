@@ -72,7 +72,8 @@ only A = 4, followed by `Ready(4)`.
 - **Setup.** `Topic::new` takes slots, a payload arena, a history buffer and
   the initial time. History must hold at least `HEADER` bytes. To start
   from an existing log, use `Topic::from_log(log, history)`. If the buffer
-  is too short, `Err(log)` returns the unchanged log for retry.
+  is too short or a preloaded entry plus its header exceeds `isize::MAX`,
+  `Err(log)` returns the unchanged log.
 - **Capacity.** Allow at least `HEADER + max_key_bytes + max_value_bytes`.
   For a reader to finish joining, history must retain all unread changes.
   Key and value lengths must each fit in `u32`, even for expired puts.
@@ -193,7 +194,7 @@ can use a single frame buffer instead.
 ## Try it
 
 ```sh
-cargo run -p hermes-broker --example demo
+cargo run -p hermes-linux --example demo
 cargo test -p hermes-core --test simulation
 ```
 

@@ -1,0 +1,249 @@
+#![deny(unsafe_code)]
+#![cfg(target_os = "linux")]
+
+mod broker;
+pub use broker::run;
+
+use hermes_broker::{HEADER, Slot, Subscription, Topic, TopicError};
+#[cfg(test)]
+use hermes_core::Frame;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::mpsc;
+#[cfg(test)]
+use std::sync::mpsc::TryRecvError;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const MAX_FRAME: usize = 64 * 1024;
+const MAX_PUBLISHERS: usize = 32;
+const MAX_SUBSCRIBERS: usize = 512;
+const SNAPSHOT_CHUNK: usize = 256 * 1024;
+const SCAN_STEPS: usize = 256;
+
+fn buffer<T: Default + Clone>(len: usize) -> io::Result<Vec<T>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)?;
+    buf.resize(len, T::default());
+    Ok(buf)
+}
+
+/// Whole Unix seconds. Clamp pre-epoch readings to the earliest representable
+/// instant. The writer also rejects any regression from its current time.
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+// One nonblocking write. Only actual progress resets the idle timeout.
+fn write_chunk(
+    socket: &mut impl Write,
+    data: &[u8],
+    budget: usize,
+    progress: &mut Instant,
+) -> io::Result<usize> {
+    let n = socket.write(&data[..data.len().min(budget)])?;
+    if n == 0 {
+        return Err(io::ErrorKind::WriteZero.into());
+    }
+    *progress = Instant::now();
+    Ok(n)
+}
+
+fn protocol(error: hermes_broker::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}"))
+}
+
+struct Publisher<S = TcpStream> {
+    socket: S,
+    state: hermes_broker::Publisher<Vec<u8>>,
+    last: Instant,
+}
+
+impl Publisher {
+    fn new(socket: TcpStream, receive: usize, frame: usize) -> io::Result<Self> {
+        socket.set_nonblocking(true)?;
+        socket.set_nodelay(true)?;
+        Self::with_io(socket, receive, frame)
+    }
+}
+
+impl<S: Read + Write> Publisher<S> {
+    fn with_io(socket: S, receive: usize, frame: usize) -> io::Result<Self> {
+        let state =
+            hermes_broker::Publisher::new(buffer(receive)?, buffer(receive / HEADER)?, frame)
+                .map_err(protocol)?;
+        Ok(Self {
+            socket,
+            state,
+            last: Instant::now(),
+        })
+    }
+
+    fn service(&mut self, topic: &mut Topic<'_>, budget: usize) -> bool {
+        if !self.state.pending().is_empty() {
+            return keep(self.flush_ack())
+                && !(self.state.is_closed() && self.state.pending().is_empty());
+        }
+        let input = self.state.input();
+        let size = input.len().min(budget);
+        match self.socket.read(&mut input[..size]) {
+            Ok(0) => false,
+            Ok(n) => {
+                self.last = Instant::now();
+                self.state.received(topic, n).is_ok() || !self.state.pending().is_empty()
+            }
+            Err(error) => keep::<()>(Err(error)),
+        }
+    }
+
+    fn flush_ack(&mut self) -> io::Result<()> {
+        let ack = self.state.pending();
+        let n = write_chunk(&mut self.socket, ack, ack.len(), &mut self.last)?;
+        self.state.written(n).map_err(protocol)
+    }
+}
+
+/// One growing prefix shared by all joining sockets. Only initialized,
+/// staged bytes below `used` may be sent.
+struct SharedSnapshot {
+    state: hermes_broker::Snapshot,
+    bytes: Vec<u8>,
+    limit: usize,
+    created: Instant,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_RESERVATION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+impl SharedSnapshot {
+    fn new(topic: &Topic<'_>) -> io::Result<Self> {
+        let limit = topic.ready_bound().ok_or(io::ErrorKind::OutOfMemory)?;
+        let mut bytes = Vec::new();
+        #[cfg(test)]
+        FAIL_RESERVATION.with(|remaining| -> io::Result<()> {
+            if let Some(n) = remaining.get() {
+                remaining.set(n.checked_sub(1));
+                if n == 0 {
+                    bytes.try_reserve_exact(usize::MAX)?;
+                }
+            }
+            Ok(())
+        })?;
+        bytes.try_reserve_exact(limit)?;
+        Ok(Self {
+            state: hermes_broker::Snapshot::new(topic),
+            bytes,
+            limit,
+            created: Instant::now(),
+        })
+    }
+
+    fn step(&mut self, topic: &Topic<'_>) -> Result<(), TopicError> {
+        let end = self
+            .state
+            .used()
+            .saturating_add(SNAPSHOT_CHUNK)
+            .min(self.limit);
+        if self.bytes.len() < end {
+            self.bytes.resize(end, 0);
+        }
+        match self.state.step(topic, &mut self.bytes, SCAN_STEPS) {
+            // A preloaded entry may exceed one scheduling chunk.
+            Err(TopicError::FrameTooLarge) if self.bytes.len() < self.limit => {
+                self.bytes.resize(
+                    self.bytes
+                        .len()
+                        .saturating_add(SNAPSHOT_CHUNK)
+                        .min(self.limit),
+                    0,
+                );
+                Ok(())
+            }
+            result => result,
+        }
+    }
+}
+
+struct Subscriber {
+    socket: TcpStream,
+    progress: Instant,
+    last_recovery: Option<Instant>,
+    state: hermes_broker::Subscriber<Vec<u8>>,
+}
+
+impl Subscriber {
+    fn new(socket: TcpStream, frame: usize) -> io::Result<Self> {
+        let state = hermes_broker::Subscriber::new(buffer(
+            frame
+                .checked_add(HEADER)
+                .ok_or(io::ErrorKind::InvalidInput)?,
+        )?)
+        .map_err(protocol)?;
+        Ok(Self {
+            socket,
+            state,
+            progress: Instant::now(),
+            last_recovery: None,
+        })
+    }
+
+    fn write_resumable(
+        &mut self,
+        topic: &Topic<'_>,
+        snapshot: Option<&SharedSnapshot>,
+        budget: usize,
+    ) -> io::Result<()> {
+        let image = snapshot
+            .map(|s| s.state.image(&s.bytes))
+            .transpose()
+            .map_err(protocol)?;
+        let data = self.state.pending(topic, image).map_err(protocol)?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        let n = write_chunk(&mut self.socket, data, budget, &mut self.progress)?;
+        self.state.written(n).map_err(protocol)
+    }
+}
+
+fn discard_snapshot(clients: &mut Vec<Subscriber>, snapshot: &mut Option<SharedSnapshot>) {
+    clients.retain(|c| !c.state.joining());
+    *snapshot = None;
+}
+
+fn keep<T>(result: io::Result<T>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(e) => matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ),
+    }
+}
+
+/// Serve a caller-owned topic with the same event loop and I/O defaults as the CLI.
+/// The caller retains the topic on shutdown and on any I/O error. Resume
+/// with new listeners and fresh connections. Unreceived replies remain unknown.
+/// The first false result from `running` permanently stops admission and reads.
+/// Queued replies get up to five seconds to drain before a timeout error.
+pub fn serve(
+    incoming: TcpListener,
+    outgoing: TcpListener,
+    topic: &mut Topic<'_>,
+    running: impl Fn() -> bool,
+) -> io::Result<()> {
+    broker::serve_ready(
+        incoming,
+        outgoing,
+        topic,
+        &broker::Limits::default(),
+        running,
+    )
+}
+
+#[cfg(test)]
+mod tests;

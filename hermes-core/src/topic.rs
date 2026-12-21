@@ -1,6 +1,6 @@
 use crate::log::{Scan, Step};
 use crate::ring::{Cursor, Ring};
-use crate::wire::{Header, Tag};
+use crate::wire::{Header, Tag, frame_fits};
 use crate::{Error, Frame, HEADER, Log, Slot};
 
 /// One writer, one encoded byte stream. No subscriber registry.
@@ -53,9 +53,18 @@ impl<'a> Topic<'a> {
         Ok(Self { log, ring })
     }
 
-    /// Start with an existing log and empty history. If history is shorter
-    /// than [`HEADER`], return the unchanged log so the caller can retry.
+    /// Start with an existing log and empty history. Return the unchanged log
+    /// if history is shorter than [`HEADER`] or a snapshot frame exceeds isize::MAX.
     pub fn from_log(log: Log<'a>, history: &'a mut [u8]) -> Result<Self, Log<'a>> {
+        // Each payload is part of the live arena. Only scan if the aggregate
+        // could exceed the slice limit once we add a header.
+        if !frame_fits(log.live_bytes() as u64)
+            && log
+                .iter()
+                .any(|e| !frame_fits((e.key.len() + e.value.len()) as u64))
+        {
+            return Err(log);
+        }
         match Ring::new(history) {
             Ok(ring) => Ok(Self { log, ring }),
             Err(_) => Err(log),

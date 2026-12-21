@@ -1,0 +1,15 @@
+[package]
+name = "hermes-linux"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+hermes-broker = { path = "../hermes-broker" }
+
+[dev-dependencies]
+hermes-core = { path = "../hermes-core" }
+hermes-client = { path = "../hermes-client" }
+
+[[bin]]
+name = "hermes-broker"
+path = "src/main.rs"

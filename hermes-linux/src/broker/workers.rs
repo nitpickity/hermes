@@ -87,7 +87,8 @@ impl Workers {
         for i in 0..limits.workers {
             let capacity = limits.subscribers / limits.workers
                 + usize::from(i < limits.subscribers % limits.workers);
-            let (mut output, returned) = Output::new(capacity, limits.queue, limits.budget)?;
+            let (mut output, returned) =
+                Output::new(capacity, limits.queue, limits.budget, limits.frame)?;
             let state = Arc::new(State::default());
             let (send, recv) = mpsc::sync_channel(limits.queue);
             let runner = if limits.workers == 1 {
@@ -129,12 +130,11 @@ impl Workers {
     pub(super) fn handoff(&mut self, clients: &mut Vec<Subscriber>, topic: &Topic<'_>) {
         let mut i = 0;
         'handoff: while i < clients.len() {
-            let Position::Live(reader) = clients[i].position else {
+            let Some(reader) = clients[i].state.continuation() else {
                 i += 1;
                 continue;
             };
-            if clients[i].has_tail() || !topic.pending(&reader).is_ok_and(|bytes| bytes.is_empty())
-            {
+            if !topic.pending(&reader).is_ok_and(|bytes| bytes.is_empty()) {
                 i += 1;
                 continue;
             }
@@ -155,7 +155,7 @@ impl Workers {
                 worker.state.active.fetch_add(1, Ordering::AcqRel);
                 match worker
                     .send
-                    .try_send(Message::Join(client.socket, client.recovery.last))
+                    .try_send(Message::Join(client.socket, client.last_recovery))
                 {
                     Ok(()) => {
                         worker.cursor = Some(reader);
@@ -253,7 +253,15 @@ fn stage<'a>(
 ) -> Option<&'a Batch> {
     let batch = pool.iter_mut().find(|b| Arc::strong_count(b) == 1)?;
     let buf = Arc::get_mut(batch)?;
-    recovery::stage(topic, reader, buf).ok()?;
+    // A small publication should not zero an entire budget-sized buffer.
+    // The unread history consists of at most two contiguous slices.
+    let mut probe = *reader;
+    let first = topic.pending(&probe).ok()?.len();
+    topic.written(&mut probe, first).ok()?;
+    let available = first + topic.pending(&probe).ok()?.len();
+    buf.resize(available.min(buf.capacity()), 0);
+    let used = hermes_broker::stage(topic, reader, buf).ok()?;
+    buf.truncate(used);
     Some(batch)
 }
 
@@ -333,11 +341,25 @@ fn return_socket(
     progress: Instant,
     data: &[u8],
     offset: usize,
+    frame: usize,
 ) -> bool {
-    let mut client = Subscriber::new(socket, Position::Resync);
-    client.progress = progress;
-    client.recovery.last = last;
-    client.restart(data, offset).is_ok() && out.try_send(client).is_ok()
+    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+        return false;
+    }
+    // Limits::validate accounts for a frame plus a Resync header per reader.
+    let Ok(bytes) = buffer(frame + HEADER) else {
+        return false;
+    };
+    let Ok(state) = hermes_broker::Subscriber::recover(bytes, data, offset) else {
+        return false;
+    };
+    out.try_send(Subscriber {
+        socket,
+        progress,
+        state,
+        last_recovery: Some(Instant::now()),
+    })
+    .is_ok()
 }
 
 struct Output {
@@ -350,6 +372,7 @@ struct Output {
     end: u128,
     depth: usize,
     budget: usize,
+    frame: usize,
 }
 
 impl Output {
@@ -357,6 +380,7 @@ impl Output {
         capacity: usize,
         depth: usize,
         budget: usize,
+        frame: usize,
     ) -> io::Result<(Self, mpsc::Receiver<Subscriber>)> {
         let mut peers = Vec::new();
         let mut set = Vec::new();
@@ -375,6 +399,7 @@ impl Output {
                 end: 0,
                 depth,
                 budget,
+                frame,
             },
             returned,
         ))
@@ -398,6 +423,7 @@ impl Output {
                 peer.progress,
                 data,
                 peer.offset,
+                self.frame,
             ) {
                 closed += 1;
             }
@@ -447,7 +473,15 @@ impl Output {
             self.delivering = false;
             while let Ok(msg) = recv.try_recv() {
                 if let Message::Join(socket, last) = msg
-                    && !return_socket(&self.return_to, socket, last, Instant::now(), &[], 0)
+                    && !return_socket(
+                        &self.return_to,
+                        socket,
+                        last,
+                        Instant::now(),
+                        &[],
+                        0,
+                        self.frame,
+                    )
                 {
                     closed += 1;
                 }
@@ -577,7 +611,7 @@ mod tests {
 
     #[test]
     fn short_writes_and_join_between_chunks() {
-        let (mut output, _) = Output::new(2, 4, 4).unwrap();
+        let (mut output, _) = Output::new(2, 4, 4, HEADER + 2).unwrap();
         let state = State::default();
         let (a, mut first) = pair();
         let (b, mut second) = pair();
@@ -599,7 +633,7 @@ mod tests {
 
     #[test]
     fn history_overrun_returns_only_the_lagged_peer_with_its_frame_suffix() {
-        let (mut output, recv) = Output::new(2, 1, HEADER + 2).unwrap();
+        let (mut output, recv) = Output::new(2, 1, HEADER + 2, HEADER + 2).unwrap();
         let state = State::default();
         state.active.store(2, Ordering::Release);
         let (slow, mut client) = pair();
@@ -630,10 +664,8 @@ mod tests {
         let mut arena = [0; 2];
         let mut ring = [0; HEADER];
         let topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
-        while recovering.has_tail() {
-            recovering
-                .write_resumable(&topic, None, 5, &mut Vec::new())
-                .unwrap();
+        while !recovering.state.waiting() {
+            recovering.write_resumable(&topic, None, 5).unwrap();
         }
         let mut resync = [0; HEADER];
         Frame::Resync.encode(&mut resync).unwrap();
@@ -781,12 +813,8 @@ mod tests {
         read(1, 2);
         // The slow worker has only staged the first chunk. A late socket
         // cannot join it before its second chunk is queued.
-        let mut late = topic.subscribe();
-        while !late.is_ready() {
-            topic.read(&mut late, &mut [0; HEADER + 2]).unwrap();
-        }
         let (socket, _client) = pair();
-        let mut clients = vec![Subscriber::new(socket, Position::Live(late))];
+        let mut clients = vec![Subscriber::live(socket, &topic)];
         workers.handoff(&mut clients, &topic);
         assert!(clients.is_empty());
         assert!(matches!(inboxes[1].try_recv(), Ok(Message::Join(_, _))));
@@ -841,10 +869,8 @@ mod tests {
             let mut arena = [0; 2];
             let mut history = [0; HEADER + 2];
             let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
-            let mut stream = topic.subscribe();
-            topic.read(&mut stream, &mut [0; HEADER]).unwrap();
             let (socket, mut reader) = pair();
-            let mut clients = vec![Subscriber::new(socket, Position::Live(stream))];
+            let mut clients = vec![Subscriber::live(socket, &topic)];
             let mut workers = Workers::start(&limits).unwrap();
             workers.handoff(&mut clients, &topic);
             assert!(clients.is_empty());
@@ -884,11 +910,9 @@ mod tests {
             }
             let recovering = !clients.is_empty();
             if let Some(client) = clients.first_mut() {
-                assert!(matches!(client.position, Position::Resync));
-                while client.has_tail() {
-                    client
-                        .write_resumable(&topic, None, limits.budget, &mut Vec::new())
-                        .unwrap();
+                assert!(client.last_recovery.is_some());
+                while !client.state.waiting() {
+                    client.write_resumable(&topic, None, limits.budget).unwrap();
                 }
             }
             drop(workers);
@@ -942,7 +966,7 @@ mod tests {
         };
         let shared = state.clone();
         let (start, wait) = mpsc::channel();
-        let (mut output, returned) = Output::new(1, 2, HEADER + 2).unwrap();
+        let (mut output, returned) = Output::new(1, 2, HEADER + 2, HEADER + 2).unwrap();
         let thread = thread::spawn(move || {
             if wait.recv().is_ok() {
                 output.run(recv, &shared);
@@ -976,10 +1000,7 @@ mod tests {
         workers.reclaim(&mut clients);
         assert_eq!(clients.len(), 1);
         assert_eq!(workers.active(), 0);
-        let mut scratch = Vec::with_capacity(HEADER + 2);
-        clients[0]
-            .write_resumable(&topic, None, HEADER, &mut scratch)
-            .unwrap();
+        clients[0].write_resumable(&topic, None, HEADER).unwrap();
         let mut resync = [0; HEADER];
         old_client.read_exact(&mut resync).unwrap();
         assert_eq!(Frame::decode(&resync), Ok(Some((Frame::Resync, &[][..]))));
@@ -987,7 +1008,7 @@ mod tests {
         recovery::rejoin(&mut clients, &mut snapshot, &topic);
         snapshot.as_mut().unwrap().step(&topic).unwrap();
         clients[0]
-            .write_resumable(&topic, snapshot.as_ref(), 128, &mut scratch)
+            .write_resumable(&topic, snapshot.as_ref(), 128)
             .unwrap();
         let mut image = [0; 2 * HEADER + 2];
         old_client.read_exact(&mut image).unwrap();

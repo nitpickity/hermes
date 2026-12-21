@@ -1,6 +1,6 @@
 #[cfg(target_os = "linux")]
 fn main() -> std::io::Result<()> {
-    hermes_broker::run()
+    hermes_linux::run()
 }
 #[cfg(not(target_os = "linux"))]
 fn main() -> std::io::Result<()> {

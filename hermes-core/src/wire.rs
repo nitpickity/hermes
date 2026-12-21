@@ -40,6 +40,11 @@ impl TryFrom<u8> for Tag {
 /// Wire header size in bytes.
 pub const HEADER: usize = 25;
 
+// Both snapshot writes and decoding need one contiguous slice per frame.
+pub(crate) fn frame_fits(payload: u64) -> bool {
+    payload <= (isize::MAX as u64) - HEADER as u64
+}
+
 #[repr(transparent)]
 pub(crate) struct Header([u8; HEADER]);
 
@@ -158,7 +163,7 @@ impl<'a> Frame<'a> {
         // A complete frame must fit in one input slice. Check before narrowing.
         let key_len = header.key_len();
         let value_len = header.value_len();
-        if HEADER as u64 + u64::from(key_len) + u64::from(value_len) > isize::MAX as u64 {
+        if !frame_fits(u64::from(key_len) + u64::from(value_len)) {
             return Err(WireError::TooLarge);
         }
         let seq = header.seq();
@@ -259,6 +264,9 @@ fn wire_header_layout() {
 
 #[test]
 fn wire_length_limits() {
+    let max_payload = (isize::MAX as u64) - HEADER as u64;
+    assert!(frame_fits(max_payload));
+    assert!(!frame_fits(max_payload + 1));
     // Test the size fields without allocating a multi-gigabyte payload.
     let mut bytes = [0xff; HEADER];
     bytes[0] = Tag::Put as u8;

@@ -110,32 +110,30 @@ fn shared_snapshot_exact_fit_includes_a_full_ring_before_ready() {
     let join = || {
         let client = connect(listener.local_addr().unwrap());
         let (socket, _) = listener.accept().unwrap();
-        (Subscriber::new(socket, Position::Snapshot(0)), client)
+        (Subscriber::new(socket, HEADER + 4).unwrap(), client)
     };
     let (mut early, mut first) = join();
     image.step(&topic).unwrap();
-    assert!(!image.subscription.is_ready());
-    assert_eq!(image.used, SCAN_STEPS * (HEADER + 4));
-    early.write_snapshot(Some(&image), SNAPSHOT_CHUNK).unwrap();
-    assert!(matches!(early.position, Position::Snapshot(n) if n == image.used));
+    assert!(!image.state.is_ready());
+    assert_eq!(image.state.used(), SCAN_STEPS * (HEADER + 4));
+    early
+        .write_resumable(&topic, Some(&image), SNAPSHOT_CHUNK)
+        .unwrap();
+    assert!(early.state.joining());
+    assert!(!early.state.has_pending(&topic, Some(&image.state)).unwrap());
 
     let (mut late, mut second) = join();
     topic.delete(&0u32.to_be_bytes()).unwrap();
     image.step(&topic).unwrap();
-    assert_eq!(image.used, image.limit);
-    assert!(image.subscription.is_ready());
+    assert_eq!(image.state.used(), image.limit);
+    assert!(image.state.is_ready());
     topic.delete(&1u32.to_be_bytes()).unwrap();
     for (peer, client) in [(&mut early, &mut first), (&mut late, &mut second)] {
-        peer.write_snapshot(Some(&image), SNAPSHOT_CHUNK).unwrap();
-        assert!(matches!(peer.position, Position::Live(_)));
-        peer.write_resumable(
-            &topic,
-            None,
-            SNAPSHOT_CHUNK,
-            &mut Vec::with_capacity(HEADER + 4),
-        )
-        .unwrap();
-        let mut wire = vec![0; image.used + HEADER + 4];
+        peer.write_resumable(&topic, Some(&image), SNAPSHOT_CHUNK)
+            .unwrap();
+        assert!(peer.state.continuation().is_some());
+        peer.write_resumable(&topic, None, SNAPSHOT_CHUNK).unwrap();
+        let mut wire = vec![0; image.state.used() + HEADER + 4];
         client.read_exact(&mut wire).unwrap();
         let mut input = wire.as_slice();
         let mut validator = hermes_core::StreamValidator::default();
@@ -177,9 +175,11 @@ fn oversized_preloaded_entry_retries_without_skipping() {
     let topic = Topic::from_log(log, &mut ring).unwrap();
     let mut image = SharedSnapshot::new(&topic).unwrap();
     image.step(&topic).unwrap();
-    assert_eq!(image.used, 0);
+    assert_eq!(image.state.used(), 0);
     image.step(&topic).unwrap();
-    let (frame, ready) = Frame::decode(&image.bytes[..image.used]).unwrap().unwrap();
+    let (frame, ready) = Frame::decode(&image.bytes[..image.state.used()])
+        .unwrap()
+        .unwrap();
     assert!(matches!(frame, Frame::Put(e) if e.value == value));
     assert_eq!(
         Frame::decode(ready),
@@ -336,25 +336,25 @@ fn command_prefix_is_independent_of_read_boundaries_and_transient_errors() {
                 input: &input,
                 ..Transport::default()
             };
-            let mut publisher = Publisher::with_io(socket, input.len()).unwrap();
+            let mut publisher = Publisher::with_io(socket, input.len(), LIMIT).unwrap();
             let mut open = true;
             for step in 0..10 {
                 for kind in [io::ErrorKind::Interrupted, io::ErrorKind::WouldBlock] {
-                    let used = publisher.used;
-                    let outstanding = publisher.ack.clone();
+                    let used = publisher.state.input().len();
+                    let outstanding = publisher.state.pending().to_vec();
                     let progress = publisher.last;
                     let unread = publisher.socket.input;
                     let sent = publisher.socket.sent.len();
                     publisher.socket.fault = Some(kind);
-                    assert!(publisher.service(&mut topic, LIMIT, split));
-                    assert_eq!(publisher.used, used);
-                    assert_eq!(publisher.ack, outstanding);
+                    assert!(publisher.service(&mut topic, split));
+                    assert_eq!(publisher.state.input().len(), used);
+                    assert_eq!(publisher.state.pending(), outstanding);
                     assert_eq!(publisher.last, progress);
                     assert_eq!(publisher.socket.input, unread);
                     assert_eq!(publisher.socket.sent.len(), sent);
                 }
                 let budget = if step == 0 { split } else { input.len() };
-                open = publisher.service(&mut topic, LIMIT, budget);
+                open = publisher.service(&mut topic, budget);
                 if !open {
                     break;
                 }
@@ -390,11 +390,11 @@ fn failed_ack_write_never_repeats_or_rolls_back_a_command() {
             input: &command,
             ..Transport::default()
         };
-        let mut publisher = Publisher::with_io(socket, command.len()).unwrap();
-        assert!(publisher.service(&mut topic, command.len(), command.len()));
+        let mut publisher = Publisher::with_io(socket, command.len(), command.len()).unwrap();
+        assert!(publisher.service(&mut topic, command.len()));
         publisher.socket.fault = fault;
         publisher.socket.write_zero = fault.is_none();
-        assert!(!publisher.service(&mut topic, command.len(), command.len()));
+        assert!(!publisher.service(&mut topic, command.len()));
         assert!(publisher.socket.sent.is_empty());
         assert_eq!(topic.pending(&stream).unwrap(), wire(put(1, b"a")));
     }
