@@ -4,7 +4,7 @@
 mod arena;
 mod broker;
 use arena::Arena;
-pub use broker::run;
+pub use broker::{offer_recovery, run};
 
 #[cfg(test)]
 use hermes_core::Frame;

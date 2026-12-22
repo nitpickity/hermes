@@ -19,6 +19,26 @@ may be rejected below that limit. The limit excludes slots, external
 allocator metadata, history and I/O buffers. Allocation failure rejects
 the command and preserves the existing entry and stream.
 
+## Recovery before publication
+
+The CLI creates a fresh 128-bit generation for every invocation. When
+`--recover` specifies the previous generation, collect at most
+`--subscribers` simultaneous offers on a separate loopback listener.
+Neither normal listener opens until a complete import succeeds.
+
+Each offer is 32 bytes. The ASCII prefix `HMR1` precedes a big-endian
+generation (u128), source head (u64) and entry count (u32). Require a
+matching generation, a positive head and a count within both head and
+slot limits. Try higher heads first. The selected donor receives byte 1.
+
+Read exactly the declared number of unique Put frames with dense ordinals
+starting at one and positive absolute deadlines, followed by Ready at the
+offered source head and EOF. Apply normal frame and storage budgets. Keep
+the candidate private, expire due keys before activation, and discard the
+whole candidate on error. Retry with empty storage. Never merge donors.
+The new log assigns its own sequences and retains no old replay history.
+Only a fresh subscription is valid across generations.
+
 ## Publication
 
 A publisher connection alternates between reading commands and draining

@@ -14,7 +14,7 @@ allocator unchanged. On Linux, install a C toolchain and Make. On macOS,
 install the Xcode Command Line Tools with `xcode-select --install` if needed.
 
 Run from the workspace root on a trusted network. Traffic is plaintext and unauthenticated. A successful acknowledgement means the
-mutation was accepted in RAM. Stopping the process loses all state.
+mutation was accepted in RAM. A normal restart starts empty.
 
 ```sh
 cargo run --release --bin hermes-broker
@@ -32,6 +32,39 @@ takes two bound listeners, `&mut Topic` and a shutdown predicate. The caller
 keeps the topic after shutdown or an error. See the [broker contract](SPEC.md).
 The embedded host uses the supplied topic’s allocator and the default I/O
 limits. The CLI also offers startup configuration.
+
+## Consumer-assisted recovery
+
+This experimental CLI mode restores a snapshot from a trusted local
+consumer. It provides no durability guarantee. Run the
+[crash test](tests/resurrection.rs) for a complete example.
+
+```sh
+cargo test -p hermes-broker --test resurrection -- --nocapture
+```
+
+1. Record the original broker's hexadecimal generation printed on stderr.
+   Bind that identity to the consumer's session out of band. The ordinary
+   TCP handshake carries only a sequence.
+2. Once the old broker is gone, retain disconnected consumers. Advance
+   expiry and call `subscriber.recovery()` before attempting a new join.
+   A missing offer means the view cannot certify a recovery point.
+3. Start the replacement with `--recover GENERATION_HEX`. It prints a
+   temporary IPv4 loopback address. Set `--recovery-port PORT` to choose
+   a fixed port. Default discovery lasts 1,000 ms (`--discovery-ms`).
+4. On each willing consumer, connect to that address and call
+   `hermes_broker::offer_recovery(socket, generation, &view)`. Configure
+   socket timeouts to cover discovery and possible earlier transfers.
+   Only selected donors send their views. An unselected offer may see EOF.
+5. The broker tries eligible donors from newest to oldest, with a default
+   30,000 ms transfer deadline per attempt (`--transfer-ms`). It exits
+   with an error if none succeeds. After startup **all readers must join
+   with zero**. The replacement has a new generation and sequence space.
+
+Use only where all local processes are trusted. A generation distinguishes
+broker lifetimes but authenticates neither endpoint. A donor can supply
+false state, and a false receiver can read all donated data. The embedded
+`serve` API never initiates discovery.
 
 ## Slow readers
 

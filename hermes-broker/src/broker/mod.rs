@@ -1,5 +1,7 @@
 //! Single-topic TCP broker with one writer and outbound workers.
+mod recovery;
 mod unix;
+pub use recovery::offer_recovery;
 mod workers;
 use super::*;
 use std::os::fd::AsRawFd;
@@ -117,12 +119,16 @@ pub fn run() -> io::Result<()> {
     let mut limits = Limits::default();
     let mut publish = String::from("127.0.0.1:7700");
     let mut subscribe = String::from("127.0.0.1:7701");
+    let mut generation = None;
+    let mut recovery_port = None;
+    let mut discovery_ms = None;
+    let mut transfer_ms = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(key) = args.next() {
         if key == "--help" {
             return writeln!(
                 io::stdout(),
-                "hermes-broker [--publish IP:PORT] [--subscribe IP:PORT] [--slots N] [--arena BYTES] [--ring BYTES] [--delete-bytes BYTES] [--frame BYTES] [--publishers N] [--subscribers N] [--receive BYTES] [--budget BYTES] [--io-workers N] [--io-queue N]"
+                "hermes-broker [--publish IP:PORT] [--subscribe IP:PORT] [--slots N] [--arena BYTES] [--ring BYTES] [--delete-bytes BYTES] [--frame BYTES] [--publishers N] [--subscribers N] [--receive BYTES] [--budget BYTES] [--io-workers N] [--io-queue N] [--recover GENERATION_HEX [--recovery-port PORT] [--discovery-ms N] [--transfer-ms N]]"
             );
         }
         let value = args
@@ -132,33 +138,79 @@ pub fn run() -> io::Result<()> {
         match key.to_str().ok_or_else(|| invalid("invalid option"))? {
             "--publish" => publish = value,
             "--subscribe" => subscribe = value,
+            "--recover" => {
+                generation = Some(
+                    u128::from_str_radix(&value, 16)
+                        .map_err(|_| invalid("expected hexadecimal generation"))?,
+                )
+            }
+            "--recovery-port" => {
+                recovery_port = Some(
+                    value
+                        .parse()
+                        .map_err(|_| invalid("invalid recovery port"))?,
+                )
+            }
+            "--discovery-ms" => {
+                discovery_ms = Some(
+                    value
+                        .parse()
+                        .map_err(|_| invalid("invalid discovery timeout"))?,
+                )
+            }
+            "--transfer-ms" => {
+                transfer_ms = Some(
+                    value
+                        .parse()
+                        .map_err(|_| invalid("invalid transfer timeout"))?,
+                )
+            }
             name => limits.set(name, &value)?,
         }
     }
+    if generation.is_none()
+        && (recovery_port.is_some() || discovery_ms.is_some() || transfer_ms.is_some())
+    {
+        return Err(invalid("recovery options require --recover"));
+    }
+    let discovery_ms = discovery_ms.unwrap_or(1000);
+    let transfer_ms = transfer_ms.unwrap_or(30000);
     limits.validate()?;
     let arena = crate::Arena::new(limits.arena)?;
     arena.check_frame(limits.frame - HEADER)?;
     let mut slots = buffer::<Slot<_>>(limits.slots)?;
     let mut ring = buffer(limits.ring)?;
     let mut removed = buffer(limits.delete_bytes)?;
-    let mut topic = Topic::with_history(
-        &mut slots,
-        &arena,
-        limits.arena,
-        &mut ring,
-        &mut removed,
-        now(),
-    )
-    .map_err(|_| invalid("invalid topic storage"))?;
+    let mut id = [0; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut id)?;
+    let log = if let Some(generation) = generation {
+        if discovery_ms == 0 || transfer_ms == 0 {
+            return Err(invalid("recovery timeouts must be positive"));
+        }
+        recovery::Discovery {
+            generation,
+            port: recovery_port.unwrap_or(0),
+            window: Duration::from_millis(discovery_ms),
+            transfer: Duration::from_millis(transfer_ms),
+        }
+        .restore(&limits, &mut slots, &arena)?
+    } else {
+        hermes_core::Log::new(&mut slots, &arena, limits.arena, now())
+            .map_err(|_| invalid("invalid log storage"))?
+    };
+    let mut topic = Topic::from_log_with_history(log, &mut ring, &mut removed)
+        .map_err(|_| invalid("invalid topic storage"))?;
     let incoming = TcpListener::bind(publish)?;
     let outgoing = TcpListener::bind(subscribe)?;
     let running = unix::shutdown_signals()?;
-    writeln!(
-        io::stderr(),
-        "publish {} subscribe {}",
+    // Keep the address line stable for tools that read only the first line.
+    let startup = format!(
+        "publish {} subscribe {}\ngeneration {:032x}\n",
         incoming.local_addr()?,
-        outgoing.local_addr()?
-    )?;
+        outgoing.local_addr()?,
+        u128::from_be_bytes(id)
+    );
+    io::stderr().write_all(startup.as_bytes())?;
     serve_ready(incoming, outgoing, &mut topic, &limits, running)
 }
 
