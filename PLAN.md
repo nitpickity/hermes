@@ -60,13 +60,15 @@ cargo test -p hermes-broker --lib
 
 ## Optional persistence
 
-The broker acknowledges changes in RAM. It starts empty on restart.
+The broker acknowledges changes in RAM. A normal restart starts empty.
+[Consumer recovery](hermes-broker/README.md#consumer-assisted-recovery)
+can restore one trusted local view from an explicitly identified lifetime.
 The host can record snapshots, ordered mutations and absolute expiry
 deadlines. Durable commit would require a separate acknowledgement.
 
 ## TODO — graceful handover to consumers
 
-- [ ] Let trusted consumers opt in to keeping and exporting a consistent
+- [x] Let trusted consumers opt in to keeping and exporting a consistent
   snapshot across disconnects, including absolute expiry deadlines.
 - [ ] On SIGTERM, stop admitting writes, finish admitted commands and
   freeze the final sequence. Keep delivery running. Send
@@ -90,3 +92,21 @@ and [allocator tests](hermes-core/tests/allocator.rs) check bounded cases.
 The [client model](hermes-core/tests/state.rs) and [host checks](hermes-broker/SPEC.md#evidence)
 exercise delivery and failure handling. They do not prove memory safety,
 panic freedom, or correctness for all inputs and thread schedules.
+
+### Proof obligations
+
+- [ ] Model the log and reference ring together. Show that every rejected
+  mutation preserves the live map, publication order, head and readable
+  history, including when a replacement allocation fails.
+- [ ] Prove snapshot and resume safety under arbitrary interleavings of
+  writes and scan steps. At aligned logical time and sufficient receiver
+  capacity, Ready must expose exactly the surviving source entries at its
+  head. Lost removals must prevent certification.
+- [ ] Show that consecutive updates preserve consistency after Ready and
+  that an unresolved sequence gap prevents donation. Assume ordered,
+  complete frames from one trusted source generation.
+- [ ] Prove recovery isolation. A failed transfer must leave no visible
+  state, even if a later candidate succeeds using the same storage. A
+  successful import must match the selected trusted donor after expiry.
+- [ ] Separate safety from progress. State which scheduling, bandwidth,
+  retention and clock assumptions let a subscriber eventually catch up.
