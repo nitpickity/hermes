@@ -30,7 +30,8 @@ fn receive(
 ) -> io::Result<()> {
     let mut sockets = Vec::new();
     for _ in 0..count {
-        let socket = TcpStream::connect_timeout(&address, TIMEOUT)?;
+        let mut socket = TcpStream::connect_timeout(&address, TIMEOUT)?;
+        socket.write_all(&[0; 8])?;
         socket.set_nonblocking(true)?;
         sockets.push(socket);
     }
@@ -112,10 +113,9 @@ fn main() -> io::Result<()> {
     let outgoing = TcpListener::bind("127.0.0.1:0")?;
     let publisher = incoming.local_addr()?;
     let subscriber = outgoing.local_addr()?;
-    let mut slots = vec![Slot::default(); KEYS];
-    let mut arena = vec![0; 2 * KEYS * 16];
+    let mut slots = (0..KEYS).map(|_| Slot::EMPTY).collect::<Vec<_>>();
     let mut history = vec![0; 64 << 20];
-    let mut log = Log::new(&mut slots, &mut arena, now()).unwrap();
+    let mut log = Log::new(&mut slots, std::alloc::System, 2 * KEYS * 16, now()).unwrap();
     let expires_at = now() + 3600;
     let mut snapshot = Vec::with_capacity(KEYS * FRAME + HEADER);
     for key in 0..KEYS as u64 {

@@ -42,13 +42,12 @@ fn storage(n: usize, size: usize, occupancy: usize, mode: &str) {
         }
     };
     let live: usize = (0..n).map(|i| 8 + len(i)).sum();
-    let mut slots = vec![Slot::default(); n];
-    let mut bytes = vec![0; live * 100 / occupancy];
+    let mut slots = (0..n).map(|_| Slot::EMPTY).collect::<Vec<_>>();
     eprintln!(
-        "live={live} reserved={}",
-        bytes.len() + n * size_of::<Slot>()
+        "live={live} logical_limit_plus_slots={}",
+        live * 100 / occupancy + n * size_of::<Slot<std::alloc::System>>()
     );
-    let mut log = Log::new(&mut slots, &mut bytes, 0).unwrap();
+    let mut log = Log::new(&mut slots, std::alloc::System, live * 100 / occupancy, 0).unwrap();
     let value = [3; 4096];
     measure("fill", n, |i| {
         let expiry = match mode {
@@ -101,46 +100,39 @@ fn storage(n: usize, size: usize, occupancy: usize, mode: &str) {
 }
 
 fn distribution(n: usize, size: usize, mode: &str) {
-    let mut history = vec![0; size * 8];
-    let mut topic = Topic::new(&mut [], &mut [], &mut history, 0).unwrap();
-    let mut start = topic.subscribe();
-    topic.read(&mut start, &mut [0; HEADER]).unwrap();
-    // Expired puts are transmitted but require no storage. Populate the entire
-    // ring before timing and replay each batch from its immutable position.
-    let value = vec![42; size - HEADER];
-    let mut positions = Vec::new();
-    let mut reader = start;
-    for _ in 0..8 {
-        positions.push(reader);
-        topic.put(&[], &value, 0).unwrap();
-        topic.written(&mut reader, size).unwrap();
+    assert!(size > HEADER);
+    let mut history = [0; 128]; // eight references
+    let mut slots = [Slot::EMPTY; 9];
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 9 * size, &mut history, 0).unwrap();
+    let value = vec![42; size - HEADER - 1];
+    let stalled = topic.subscribe();
+    for key in 0..8 {
+        topic.put(&[key], &value, 1).unwrap();
     }
     if mode == "stall" {
-        topic.put(&[], &value, 0).unwrap();
+        topic.put(&[8], &value, 1).unwrap();
     }
-    let mut readers = vec![start; n];
-    let mut buffers = vec![vec![0u8; if mode == "cursor" { 0 } else { size }]; n];
+    let mut buffers = vec![vec![0; size]; n];
     let rounds = (512 * 1024 * 1024 / (size * n)).clamp(64, 16384);
     measure("broadcast", rounds, |round| {
         let mut delivered = 0;
-        for (i, reader) in readers.iter_mut().enumerate() {
+        for (i, dst) in buffers.iter_mut().enumerate() {
             if mode == "stall" && i % 10 == 0 {
-                assert_eq!(topic.pending(reader), Err(TopicError::Lagged));
+                assert!(matches!(
+                    topic.has_pending(&stalled),
+                    Err(TopicError::Lagged)
+                ));
                 continue;
             }
-            *reader = positions[if mode == "stall" {
-                1 + round % 7
-            } else {
-                round % 8
-            }];
-            let src = &topic.pending(reader).unwrap()[..size];
+            let mut reader = topic
+                .resume((round % 8 + usize::from(mode == "stall")) as u64)
+                .unwrap();
             if mode != "cursor" {
-                buffers[i].copy_from_slice(src);
-                black_box(&buffers[i]);
+                assert_eq!(topic.read(&mut reader, dst), Ok(size));
+                black_box(dst);
+                delivered += size;
             }
-            topic.written(reader, size).unwrap();
             black_box(reader);
-            delivered += size;
         }
         delivered
     });

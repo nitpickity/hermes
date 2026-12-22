@@ -7,11 +7,16 @@ mod join;
 use join::*;
 
 fn run(puts: &[Put], writes: usize, calls: usize) {
-    let mut slots = vec![Slot::default(); KEYS];
-    // Enough append space for preload, warmup and the whole run without packing.
-    let mut arena = vec![0; puts.iter().map(|p| p.size + 8).sum()];
+    let mut slots = (0..KEYS).map(|_| Slot::EMPTY).collect::<Vec<_>>();
     let mut history = vec![0; RING];
-    let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
+    let mut topic = Topic::new(
+        &mut slots,
+        std::alloc::System,
+        puts.iter().map(|p| p.size + 8).sum(),
+        &mut history,
+        0,
+    )
+    .unwrap();
     let mut value = vec![0x5a; MAX_VALUE];
     let mut source = vec![0; KEYS];
     let mut view = vec![0; KEYS];
@@ -153,17 +158,19 @@ fn run(puts: &[Put], writes: usize, calls: usize) {
         if let Some(position) = &mut subscription
             && position.is_ready()
         {
+            if batch.len() < MAX_FRAME {
+                batch.resize(MAX_FRAME, 0);
+            }
             while left != 0 {
-                let live = topic.pending(position).unwrap();
-                if live.is_empty() {
+                used = topic.read(position, &mut batch).unwrap();
+                sent = left.min(used);
+                input.extend_from_slice(&batch[..sent]);
+                left -= sent;
+                if used == 0 {
                     break;
                 }
-                let n = left.min(live.len());
-                input.extend_from_slice(&live[..n]);
-                topic.written(position, n).unwrap();
-                left -= n;
             }
-            caught_up = sent == used && topic.pending(position).unwrap().is_empty();
+            caught_up = sent == used && !topic.has_pending(position).unwrap();
         }
         total_bytes += BUDGET - left;
         ready |= receive(&mut input, &mut validator, &mut view, puts, &value);

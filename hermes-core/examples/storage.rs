@@ -3,9 +3,8 @@ use std::time::Instant;
 
 fn main() {
     let n: usize = std::env::args().nth(1).unwrap().parse().unwrap();
-    let mut slots = vec![Slot::default(); n];
-    let mut bytes = vec![0; (n + 500) * 3334];
-    let mut log = Log::new(&mut slots, &mut bytes, 0).unwrap();
+    let mut slots = (0..n).map(|_| Slot::EMPTY).collect::<Vec<_>>();
+    let mut log = Log::new(&mut slots, std::alloc::System, (n + 500) * 3334, 0).unwrap();
     let start = Instant::now();
     for i in 0..n {
         log.put(&(i as u64).to_le_bytes(), &[1; 3326], 10).unwrap();

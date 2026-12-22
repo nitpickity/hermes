@@ -82,7 +82,10 @@ pub(super) fn receive(
 }
 
 // Benchmark control only. Finish the same rolling scan in a single turn.
-pub(super) fn one_turn(topic: &Topic<'_>, out: &mut [u8]) -> (Subscription, usize) {
+pub(super) fn one_turn(
+    topic: &Topic<'_, std::alloc::System>,
+    out: &mut [u8],
+) -> (Subscription, usize) {
     let mut scan = topic.subscribe();
     let mut used = 0;
     loop {

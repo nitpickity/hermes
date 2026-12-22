@@ -21,10 +21,9 @@ fn run_case(
     retention: usize,
     steps: usize,
 ) {
-    let mut slots = vec![Slot::default(); INITIAL];
-    let mut arena = vec![0; INITIAL * 12];
-    let mut ring = vec![0; retention * PUT_BYTES];
-    let mut log = Log::new(&mut slots, &mut arena, 0).unwrap();
+    let mut slots = (0..INITIAL).map(|_| Slot::EMPTY).collect::<Vec<_>>();
+    let mut ring = vec![0; retention * 16];
+    let mut log = Log::new(&mut slots, std::alloc::System, INITIAL * 12, 0).unwrap();
     let mut model = Model::default();
     let mut deadlines = vec![u64::MAX; INITIAL];
     for key in 0..INITIAL as u32 {
@@ -80,13 +79,7 @@ fn run_case(
                 model.bytes += PUT_BYTES;
             }
         }
-        session.transfer(
-            &topic,
-            &model,
-            retention * PUT_BYTES,
-            reads * PUT_BYTES,
-            &mut stats,
-        );
+        session.transfer(&topic, &model, reads * PUT_BYTES, &mut stats);
         if stats.caught_up {
             break;
         }
@@ -105,13 +98,7 @@ fn run_case(
     while !stats.caught_up {
         recovery += 1;
         assert!(recovery <= 4 * INITIAL.div_ceil(reads) + 10);
-        session.transfer(
-            &topic,
-            &model,
-            retention * PUT_BYTES,
-            reads * PUT_BYTES,
-            &mut stats,
-        );
+        session.transfer(&topic, &model, reads * PUT_BYTES, &mut stats);
     }
     let published = model.bytes;
     println!(
@@ -136,10 +123,7 @@ fn convergence_matrix() {
                 for reads in [writes, writes * 3 / 2, writes * 2, writes * 4] {
                     for retention in [1024, 1792, 2048, 4096] {
                         for mode in [Image, Incremental] {
-                            let steps = match mode {
-                                Image => 0,
-                                Incremental => 2 * reads,
-                            };
+                            let steps = 2 * reads;
                             run_case(mode, workload, seed, writes, reads, retention, steps);
                         }
                     }

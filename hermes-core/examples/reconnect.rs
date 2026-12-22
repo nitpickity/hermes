@@ -30,7 +30,12 @@ struct Cache {
     builds: usize,
 }
 
-fn stage(topic: &Topic<'_>, scan: &mut Subscription, dst: &mut [u8], budget: usize) -> usize {
+fn stage(
+    topic: &Topic<'_, std::alloc::System>,
+    scan: &mut Subscription,
+    dst: &mut [u8],
+    budget: usize,
+) -> usize {
     let mut used = 0;
     for _ in 0..256 {
         used += topic.read(scan, &mut dst[used..used + MAX_FRAME]).unwrap();
@@ -43,7 +48,7 @@ fn stage(topic: &Topic<'_>, scan: &mut Subscription, dst: &mut [u8], budget: usi
 
 impl Cache {
     // All arrivals are inside the demo's 30 second cache lifetime.
-    fn admit(&mut self, topic: &Topic<'_>, method: Method) -> Source {
+    fn admit(&mut self, topic: &Topic<'_, std::alloc::System>, method: Method) -> Source {
         if let Some(subscription) = self.subscription
             && topic.has_pending(&subscription).is_ok()
         {
@@ -66,7 +71,7 @@ impl Cache {
         }
     }
 
-    fn fill(&mut self, topic: &Topic<'_>, work: &mut u128) {
+    fn fill(&mut self, topic: &Topic<'_, std::alloc::System>, work: &mut u128) {
         if let Some(subscription) = &mut self.subscription
             && !subscription.is_ready()
         {
@@ -95,7 +100,12 @@ struct Stream {
 }
 
 impl Stream {
-    fn new(topic: &Topic<'_>, cache: &mut Cache, method: Method, work: &mut u128) -> Self {
+    fn new(
+        topic: &Topic<'_, std::alloc::System>,
+        cache: &mut Cache,
+        method: Method,
+        work: &mut u128,
+    ) -> Self {
         let image = matches!(method, Method::Image | Method::Shared);
         let batch = if image {
             Vec::new()
@@ -133,7 +143,7 @@ impl Stream {
         }
     }
 
-    fn lagged(&self, topic: &Topic<'_>, cache: &Cache) -> bool {
+    fn lagged(&self, topic: &Topic<'_, std::alloc::System>, cache: &Cache) -> bool {
         let subscription = match &self.source {
             Source::Shared => cache.subscription.as_ref().unwrap(),
             Source::Private(subscription) => subscription,
@@ -141,7 +151,13 @@ impl Stream {
         topic.has_pending(subscription) == Err(TopicError::Lagged)
     }
 
-    fn send(&mut self, topic: &Topic<'_>, image: &[u8], budget: usize, work: &mut u128) -> usize {
+    fn send(
+        &mut self,
+        topic: &Topic<'_, std::alloc::System>,
+        image: &[u8],
+        budget: usize,
+        work: &mut u128,
+    ) -> usize {
         let mut left = budget;
         let mut staged = false;
         while left > 0 {
@@ -169,14 +185,14 @@ impl Stream {
                         *work += start.elapsed().as_nanos();
                     }
                     Source::Private(reader) => {
-                        let live = topic.pending(reader).unwrap();
-                        if live.is_empty() {
+                        if self.batch.is_empty() {
+                            self.batch.resize(MAX_FRAME, 0);
+                        }
+                        let n = topic.read(reader, &mut self.batch).unwrap();
+                        if n == 0 {
                             break;
                         }
-                        let n = left.min(live.len());
-                        self.input.extend_from_slice(&live[..n]);
-                        topic.written(reader, n).unwrap();
-                        left -= n;
+                        self.unsent = 0..n;
                     }
                 }
             }
@@ -186,10 +202,16 @@ impl Stream {
 }
 
 fn run(case: &Case, method: Method, puts: &[Put]) {
-    let mut slots = vec![Slot::default(); KEYS];
-    let mut arena = vec![0; puts.iter().map(|p| p.size + 8).sum()];
+    let mut slots = (0..KEYS).map(|_| Slot::EMPTY).collect::<Vec<_>>();
     let mut history = vec![0; RING];
-    let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
+    let mut topic = Topic::new(
+        &mut slots,
+        std::alloc::System,
+        puts.iter().map(|p| p.size + 8).sum(),
+        &mut history,
+        0,
+    )
+    .unwrap();
     let mut source = vec![0; KEYS];
     let mut value = vec![0x5a; MAX_VALUE];
     let mut cache = Cache::default();
@@ -349,10 +371,9 @@ fn main() {
 #[test]
 fn shared_scan_replays_deletes_for_a_reader_joining_mid_build() {
     use hermes_core::Frame;
-    let mut slots = [Slot::default(); 3];
-    let mut arena = vec![0; BUDGET + 16];
+    let mut slots = [Slot::EMPTY; 3];
     let mut history = vec![0; BUDGET + 256];
-    let mut log = hermes_core::Log::new(&mut slots, &mut arena, 0).unwrap();
+    let mut log = hermes_core::Log::new(&mut slots, std::alloc::System, BUDGET + 16, 0).unwrap();
     let value = vec![1; BUDGET / 2];
     log.put(b"a", &value, 9).unwrap();
     log.put(b"b", &value, 9).unwrap();

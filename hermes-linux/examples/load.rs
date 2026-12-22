@@ -93,18 +93,17 @@ fn main() {
     let outgoing = TcpListener::bind("127.0.0.1:0").unwrap();
     let publisher = incoming.local_addr().unwrap();
     let subscriber = outgoing.local_addr().unwrap();
-    let mut slots = vec![Slot::default(); KEYS];
+    let mut slots = (0..KEYS).map(|_| Slot::EMPTY).collect::<Vec<_>>();
     let arena =
         std::env::var("ARENA_BYTES").map_or((KEYS + 1000) * (SIZE + 8), |s| s.parse().unwrap());
-    let mut bytes = vec![0; arena];
     let mut history = vec![0; 16 << 20];
-    let mut log = Log::new(&mut slots, &mut bytes, now()).unwrap();
+    let mut log = Log::new(&mut slots, std::alloc::System, arena, now()).unwrap();
     let expiry = now() + 3600;
     for i in 0..KEYS as u64 {
         log.put(&i.to_le_bytes(), &[1; SIZE], expiry).unwrap();
     }
     println!(
-        "{} keys, {} raw bytes, {arena} arena bytes, {clients} TCP clients, {seconds}s stages",
+        "{} keys, {} raw bytes, {arena} logical byte limit, {clients} TCP clients, {seconds}s stages",
         log.len(),
         KEYS * (SIZE + 8)
     );
@@ -128,7 +127,8 @@ fn main() {
         let (ready, rx) = mpsc::channel();
         let counts = &counts;
         for _ in 0..clients {
-            let socket = TcpStream::connect(subscriber).unwrap();
+            let mut socket = TcpStream::connect(subscriber).unwrap();
+            socket.write_all(&[0; 8]).unwrap();
             let ready = ready.clone();
             scope.spawn(move || receive(socket, ready, epoch, counts));
         }

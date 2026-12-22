@@ -78,6 +78,7 @@ def fanout(count):
         readers = []
         for _ in range(count):
             reader = connect(port)
+            reader.sendall(bytes(8))
             if receive(reader, HEADER.size) != HEADER.pack(3, 0, 0, 0, 0):
                 raise RuntimeError("expected Ready(0)")
             readers.append(pool.submit(drain, reader, len(batch) * ROUNDS))
@@ -90,6 +91,7 @@ def fanout(count):
 
 def snapshot(port):
     with connect(port) as sock, sock.makefile("rb") as stream:
+        sock.sendall(bytes(8))
         while True:
             tag, head, _, key, value = HEADER.unpack(stream.read(HEADER.size))
             if tag == 3:

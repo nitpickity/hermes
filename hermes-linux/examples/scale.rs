@@ -100,6 +100,7 @@ fn publish(writer: &mut TcpStream, data: &[u8], acks: &mut [u8]) {
 }
 
 fn ready(socket: &mut TcpStream) {
+    socket.write_all(&[0; 8]).unwrap();
     let mut buf = [0; HEADER];
     socket.read_exact(&mut buf).unwrap();
     assert_eq!(
@@ -131,6 +132,7 @@ fn receive(socket: TcpStream, size: usize, count: usize) -> u64 {
 fn snapshot(addr: SocketAddr, size: usize) -> Duration {
     let start = Instant::now();
     let mut socket = BufReader::with_capacity(128 << 10, connect(addr));
+    socket.get_mut().write_all(&[0; 8]).unwrap();
     let mut buf = vec![0; HEADER + 4 + size];
     let mut validator = StreamValidator::default();
     let mut seen = vec![false; 4096];
