@@ -1,4 +1,4 @@
-//! Single-generation crash model. No recovery messages on the production wire.
+//! Single-generation crash model with idealized catch-up confirmation.
 use super::*;
 use crate::{Subscription, Topic};
 use std::{alloc::System, vec};
@@ -15,10 +15,13 @@ struct Reader<'a> {
 impl Reader<'_> {
     fn step(&mut self, source: &Topic<'_, System>) {
         if !source.has_pending(&self.cursor).unwrap() {
-            // Model a separate ordered catch-up marker. The broker may die
-            // between the last mutation and this confirmation.
-            self.consistent = true;
-            return;
+            // Model an immediate same-generation resume after a gap. The
+            // source emits Ready through its normal catch-up path.
+            if self.consistent {
+                return;
+            }
+            self.sub.disconnect();
+            self.cursor = source.resume(self.sub.resume().unwrap()).unwrap();
         }
         let mut bytes = [0; HEADER + 2];
         let n = source.read(&mut self.cursor, &mut bytes).unwrap();
@@ -48,16 +51,9 @@ fn matches_state(view: &Subscriber<'_, System>, state: State, now: u64) -> bool 
 fn restore(donor: &Subscriber<'_, System>, expected: State, now: u64) {
     let mut slots = [Slot::EMPTY; KEYS];
     let mut importer = Subscriber::new(&mut slots, System, KEYS * 2, now).unwrap();
-    // The donor's local log numbers belong to the export, not the
-    // old broker. Its source watermark was used only for selection.
-    for entry in donor.view.iter() {
-        importer.apply(Frame::Put(entry)).unwrap();
+    for frame in donor.recovery().unwrap().frames() {
+        importer.apply(frame).unwrap();
     }
-    importer
-        .apply(Frame::Ready {
-            head: donor.view.head(),
-        })
-        .unwrap();
     let mut history = [0; 512];
     let recovered = Topic::from_log(importer.view, &mut history).ok().unwrap();
     let mut fresh = [Slot::EMPTY; KEYS];
@@ -166,6 +162,10 @@ fn simulate<const N: usize>(trials: usize) -> Stats {
         for reader in &mut readers {
             reader.sub.disconnect();
             reader.sub.advance(now).unwrap();
+            assert_eq!(
+                reader.sub.recovery().is_some(),
+                reader.consistent && reader.sub.head() != Some(0)
+            );
             if reader.consistent {
                 assert!(matches_state(
                     &reader.sub,
@@ -212,4 +212,33 @@ fn simulate<const N: usize>(trials: usize) -> Stats {
             .copied())
     );
     stats
+}
+
+#[test]
+fn only_disconnected_consistent_views_can_export() {
+    let mut slots = [Slot::EMPTY; 2];
+    let mut sub = Subscriber::new(&mut slots, System, 16, 0).unwrap();
+    sub.apply(put(1, b"a")).unwrap();
+    sub.apply(Frame::Ready { head: 1 }).unwrap();
+    assert!(sub.recovery().is_none());
+    sub.apply(put(3, b"b")).unwrap();
+    sub.apply(put(4, b"a")).unwrap();
+    sub.disconnect();
+    assert!(sub.recovery().is_none());
+    assert_eq!(sub.resume(), Ok(4));
+    assert!(sub.recovery().is_none());
+    sub.apply(Frame::Ready { head: 4 }).unwrap();
+    sub.disconnect();
+    assert!(sub.recovery().unwrap().frames().eq([
+        put(1, b"b"),
+        put(2, b"a"),
+        Frame::Ready { head: 4 }
+    ]));
+    sub.advance(9).unwrap();
+    assert!(
+        sub.recovery()
+            .unwrap()
+            .frames()
+            .eq([Frame::Ready { head: 4 }])
+    );
 }

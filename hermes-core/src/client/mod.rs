@@ -101,6 +101,8 @@ pub struct Subscriber<'a, A: Allocator + Copy> {
     view: Log<'a, A>,
     validator: Option<StreamValidator>,
     head: Option<u64>,
+    // A skipped publication may still have its replacement in flight.
+    consistent: bool,
 }
 
 impl<'a, A: Allocator + Copy> Subscriber<'a, A> {
@@ -115,6 +117,7 @@ impl<'a, A: Allocator + Copy> Subscriber<'a, A> {
             view: Log::new(slots, heap, max_bytes, now)?,
             validator: Some(StreamValidator::default()),
             head: None,
+            consistent: false,
         })
     }
 
@@ -149,6 +152,20 @@ impl<'a, A: Allocator + Copy> Subscriber<'a, A> {
         self.validator = None;
     }
 
+    /// Opt in to exporting a disconnected, consistent view. A sequence gap
+    /// blocks export until a same-generation catch-up completes with Ready.
+    /// Advance expiry before borrowing the view. The host tracks generation.
+    pub fn recovery(&self) -> Option<Recovery<'_, A>> {
+        let head = self.head?;
+        if self.validator.is_some() || !self.consistent || head == 0 {
+            return None;
+        }
+        Some(Recovery {
+            head,
+            view: &self.view,
+        })
+    }
+
     /// Reuse a disconnected replica for a nonzero resume request. Send the
     /// returned sequence in big-endian order to the same topic instance.
     /// Hide the map until Ready. If catch-up fails, rebuild from empty.
@@ -159,6 +176,7 @@ impl<'a, A: Allocator + Copy> Subscriber<'a, A> {
             .ok_or(Error::Protocol(WireError::OutOfOrder))?;
         self.validator = Some(StreamValidator::after(after));
         self.head = None;
+        self.consistent = false;
         Ok(after)
     }
 
@@ -182,9 +200,44 @@ impl<'a, A: Allocator + Copy> Subscriber<'a, A> {
                 self.view.delete(key).map_err(Error::Storage)?;
             }
         }
-        self.head = validator.live_head();
+        let next = validator.live_head();
+        self.consistent = matches!(frame, Frame::Ready { .. })
+            || (self.consistent && self.head.is_some_and(|h| h.checked_add(1) == next));
+        self.head = next;
         self.validator = Some(validator);
         Ok(())
+    }
+}
+
+/// A frozen donor view. The source head is independent of local log numbering.
+pub struct Recovery<'a, A: Allocator + Copy> {
+    head: u64,
+    view: &'a Log<'a, A>,
+}
+
+impl<A: Allocator + Copy> Recovery<'_, A> {
+    pub fn head(&self) -> u64 {
+        self.head
+    }
+
+    pub fn count(&self) -> usize {
+        self.view.len()
+    }
+
+    /// Dense transfer ordinals detect omitted frames. Ready names the old
+    /// source head even if every key has been deleted or expired.
+    pub fn frames(&self) -> impl Iterator<Item = Frame<'_>> {
+        self.view
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                // Slot count is bounded by u32::MAX.
+                Frame::Put(Entry {
+                    seq: i as u64 + 1,
+                    ..entry
+                })
+            })
+            .chain(core::iter::once(Frame::Ready { head: self.head }))
     }
 }
 

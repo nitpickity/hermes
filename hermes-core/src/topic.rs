@@ -69,6 +69,21 @@ impl<'a, A: Allocator + Copy> Topic<'a, A> {
 
     /// Preloaded sequences precede all retained changes.
     pub fn from_log(log: Log<'a, A>, history: &'a mut [u8]) -> Result<Self, Log<'a, A>> {
+        let ring = Ring::new(history, log.head());
+        Self::preload(log, ring)
+    }
+
+    /// Like from_log, with independent reference and removal-key buffers.
+    pub fn from_log_with_history(
+        log: Log<'a, A>,
+        refs: &'a mut [u8],
+        keys: &'a mut [u8],
+    ) -> Result<Self, Log<'a, A>> {
+        let ring = Ring::with_buffers(refs, keys, log.head());
+        Self::preload(log, ring)
+    }
+
+    fn preload(log: Log<'a, A>, ring: Result<Ring<'a>, TopicError>) -> Result<Self, Log<'a, A>> {
         if !frame_fits(log.live_bytes() as u64)
             && log
                 .iter()
@@ -76,7 +91,7 @@ impl<'a, A: Allocator + Copy> Topic<'a, A> {
         {
             return Err(log);
         }
-        match Ring::new(history, log.head()) {
+        match ring {
             Ok(ring) => Ok(Self { log, ring }),
             Err(_) => Err(log),
         }

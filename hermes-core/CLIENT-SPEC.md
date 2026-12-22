@@ -63,6 +63,17 @@ Ready must be at least that sequence. An invalid resume request returns
 requires a fresh subscriber. Only reuse a map across connections when
 the host knows the topic lifetime has not changed.
 
+### Recovery offers
+
+A donor explicitly borrows a frozen view with `Subscriber::recovery()`.
+Only a disconnected, visible, nonzero head is eligible. Ready establishes
+consistency and consecutive live updates preserve it. Any live gap blocks
+export until another successful Ready, even after further consecutive
+updates. A same-lifetime resume can restore eligibility. Advance local
+expiry before borrowing. A valid snapshot may contain zero entries.
+The host supplies the original generation separately. Transfer ordinals
+and the donor's local storage sequences cannot identify the source head.
+
 ### Capacity and correctness
 
 One map uses the entire slot and live byte budget. Size it for the
