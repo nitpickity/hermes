@@ -57,7 +57,10 @@ impl Reader {
     }
 
     /// Keep a partial frame across reads, including idle timeouts.
-    pub fn read(&mut self, subscriber: &mut Subscriber<'_>) -> io::Result<Option<u64>> {
+    pub fn read(
+        &mut self,
+        subscriber: &mut Subscriber<'_, std::alloc::System>,
+    ) -> io::Result<Option<u64>> {
         let result = self.read_once(subscriber);
         if let Err(error) = &result
             && !retryable(error)
@@ -67,7 +70,10 @@ impl Reader {
         result
     }
 
-    fn read_once(&mut self, subscriber: &mut Subscriber<'_>) -> io::Result<Option<u64>> {
+    fn read_once(
+        &mut self,
+        subscriber: &mut Subscriber<'_, std::alloc::System>,
+    ) -> io::Result<Option<u64>> {
         if self.used == self.buffer.len() {
             return Err(io::Error::other("frame exceeds reader capacity"));
         }

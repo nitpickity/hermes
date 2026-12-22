@@ -349,9 +349,8 @@ fn invalid_headers_fail_before_waiting_for_a_body() {
 fn fragmented_snapshot_then_live_delete() {
     use crate::{Log, Slot, Topic};
 
-    let mut slots = [Slot::default(); 2];
-    let mut bytes = [0; 8];
-    let mut log = Log::new(&mut slots, &mut bytes, 2).unwrap();
+    let mut slots = [Slot::EMPTY; 2];
+    let mut log = Log::new(&mut slots, std::alloc::System, 8, 2).unwrap();
     log.put(b"k", b"old", 9).unwrap();
     log.put(b"k", b"", 8).unwrap();
     log.put(b"x", b"gone", 2).unwrap();

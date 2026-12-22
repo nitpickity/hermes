@@ -10,7 +10,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn new(topic: &Topic<'_>) -> Self {
+    pub fn new(topic: &Topic<'_, impl core::alloc::Allocator + Copy>) -> Self {
         Self {
             cursor: topic.subscribe(),
             used: 0,
@@ -25,7 +25,10 @@ impl Snapshot {
         self.cursor.is_ready()
     }
 
-    pub fn check(&self, topic: &Topic<'_>) -> Result<(), TopicError> {
+    pub fn check(
+        &self,
+        topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
+    ) -> Result<(), TopicError> {
         topic.has_pending(&self.cursor).map(|_| ())
     }
 
@@ -33,7 +36,7 @@ impl Snapshot {
     /// FrameTooLarge. On lag discard the image and disconnect its readers.
     pub fn step(
         &mut self,
-        topic: &Topic<'_>,
+        topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
         out: &mut [u8],
         steps: usize,
     ) -> Result<(), TopicError> {
@@ -125,7 +128,7 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
 
     pub fn has_pending(
         &self,
-        topic: &Topic<'_>,
+        topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
         snapshot: Option<&Snapshot>,
     ) -> Result<bool, Error> {
         match self.position {
@@ -143,7 +146,7 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
     /// leaves it. A live lag can be recovered with `resync`.
     pub fn pending<'a>(
         &'a mut self,
-        topic: &Topic<'_>,
+        topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
         image: Option<Image<'a>>,
     ) -> Result<&'a [u8], Error> {
         match &mut self.position {
@@ -251,7 +254,11 @@ fn frame_end(bytes: &[u8], sent: usize) -> Result<usize, Error> {
 /// Stage a shareable batch of complete live frames, including across wrap.
 /// The cursor advances only through the returned prefix. Retain the batch
 /// until sent. On insufficient capacity the cursor remains unchanged.
-pub fn stage(topic: &Topic<'_>, reader: &mut Subscription, out: &mut [u8]) -> Result<usize, Error> {
+pub fn stage(
+    topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
+    reader: &mut Subscription,
+    out: &mut [u8],
+) -> Result<usize, Error> {
     let mut pos = *reader;
     let mut used = 0;
     while used < out.len() {

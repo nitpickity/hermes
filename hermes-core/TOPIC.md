@@ -5,8 +5,9 @@ A new reader gets the current state, then follows live changes. The log
 keeps the latest value for each key. A bounded history buffer keeps recent
 changes in publication order, including deletes.
 
-The crate uses `no_std`, with no heap allocation, unsafe code or external
-dependencies. You supply the buffers, advance time and move the bytes.
+The crate uses `no_std` and has no external dependencies. Supply a
+[caller-provided allocator](README.md#caller-provided-allocator),
+slot storage and history. A failed allocation leaves history unchanged.
 
 ## Example
 
@@ -19,13 +20,12 @@ Each put in this example takes 27 bytes. History holds two puts.
 use hermes_core::{Frame, HEADER, Slot, Topic, TopicError};
 
 fn main() -> Result<(), TopicError> {
-    let mut slots = [Slot::default(); 1];
-    let mut arena = [0; 8];
+    let mut slots = [Slot::EMPTY; 1];
     const PUT_BYTES: usize = HEADER + 1 + 1; // header + key + value
     let mut history = [0; 2 * PUT_BYTES];
     let now = 10;
     let deadline = now + 80;
-    let mut topic = Topic::new(&mut slots, &mut arena, &mut history, now)?;
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 8, &mut history, now)?;
 
     topic.put(b"A", b"1", deadline)?;
     let mut fast = topic.subscribe();
@@ -55,8 +55,9 @@ fn main() -> Result<(), TopicError> {
 
 ## History and lag
 
-Each mutation adds one encoded frame to history, regardless of reader
-count. Each reader holds a `Subscription` tracking its progress.
+The topic appends one frame for each successful put or deletion of a live
+key, regardless of reader count. Each reader tracks its progress in a
+`Subscription`.
 
 ```text
 Absolute offset    0         27        54        81        108
@@ -69,12 +70,13 @@ The slow reader still needs A = 2. A = 4 overwrote those bytes. The fast
 reader has consumed all four publications. A fresh snapshot now contains
 only A = 4, followed by `Ready(4)`.
 
-- **Setup.** `Topic::new` takes slots, a payload arena, a history buffer and
-  the initial time. History must hold at least `HEADER` bytes. To start
-  from an existing log, use `Topic::from_log(log, history)`. If the buffer
+- **Setup.** `Topic::new(slots, heap, max_bytes, history, now)` uses the
+  [log limits](../SPEC.md#capacity-and-failure) for live entries. History must
+  hold at least `HEADER` bytes. To start from an existing log, use
+  `Topic::from_log(log, history)`. If the buffer
   is too short or a preloaded entry plus its header exceeds `isize::MAX`,
   `Err(log)` returns the unchanged log.
-- **Capacity.** Allow at least `HEADER + max_key_bytes + max_value_bytes`.
+- **History capacity.** Allow at least `HEADER + max_key_bytes + max_value_bytes`.
   For a reader to finish joining, history must retain all unread changes.
   Key and value lengths must each fit in `u32`, even for expired puts.
   `Topic` checks both the wire format and history capacity before changing

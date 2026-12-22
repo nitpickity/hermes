@@ -14,7 +14,10 @@ impl Subscriber {
     }
 
     #[cfg(test)]
-    pub(super) fn live(socket: TcpStream, topic: &Topic<'_>) -> Self {
+    pub(super) fn live(
+        socket: TcpStream,
+        topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
+    ) -> Self {
         let mut image = SharedSnapshot::new(topic).unwrap();
         while !image.state.is_ready() {
             image.step(topic).unwrap();
@@ -32,7 +35,7 @@ impl Subscriber {
 pub(super) fn rejoin(
     clients: &mut Vec<Subscriber>,
     snapshot: &mut Option<SharedSnapshot>,
-    topic: &Topic<'_>,
+    topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
 ) {
     let waiting = |c: &Subscriber| c.state.waiting();
     if !clients.iter().any(waiting) || clients.iter().any(|c| c.state.joining()) {
@@ -97,10 +100,10 @@ mod tests {
                 receive: 128,
                 ..Limits::tiny()
             };
-            let mut slots = [Slot::default(); 3];
-            let mut arena = [0; 6];
+            let mut slots = [Slot::EMPTY; 3];
             let mut ring = [0; HEADER + 2];
-            let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
+            let mut topic =
+                Topic::new(&mut slots, std::alloc::System, 6, &mut ring, now()).unwrap();
             std::thread::scope(|scope| {
                 let (stop, rx) = mpsc::channel::<()>();
                 let server = scope.spawn(move || {
@@ -108,13 +111,17 @@ mod tests {
                         matches!(rx.try_recv(), Err(TryRecvError::Empty))
                     })
                 });
-                let mut subscriber_slots = [Slot::default(); 6];
-                let mut bytes = [0; 12];
-                let mut subscriber =
-                    hermes_client::Subscriber::new(&mut subscriber_slots, &mut bytes, 0).unwrap();
+                let mut subscriber_slots = [Slot::EMPTY; 6];
+                let mut subscriber = hermes_client::Subscriber::new(
+                    &mut subscriber_slots,
+                    std::alloc::System,
+                    12,
+                    0,
+                )
+                .unwrap();
                 fn receive(
                     reader: &mut TcpStream,
-                    subscriber: &mut hermes_client::Subscriber<'_>,
+                    subscriber: &mut hermes_client::Subscriber<'_, std::alloc::System>,
                     expected: Frame<'_>,
                 ) {
                     read(reader, expected);
@@ -172,10 +179,9 @@ mod tests {
 
     #[test]
     fn inline_finishes_partial_frame_before_resync_even_after_ring_wrap() {
-        let mut slots = [Slot::default()];
-        let mut arena = [0; 2];
+        let mut slots = [Slot::EMPTY];
         let mut ring = [0; HEADER + 3];
-        let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
+        let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut ring, 0).unwrap();
         topic.put(b"k", b"v", u64::MAX).unwrap();
         let mut image = SharedSnapshot::new(&topic).unwrap();
         image.step(&topic).unwrap();
@@ -213,10 +219,9 @@ mod tests {
 
     #[test]
     fn rejoin_waits_for_existing_readers_then_shares_a_fresh_view() {
-        let mut slots = [Slot::default()];
-        let mut arena = [0; 2];
+        let mut slots = [Slot::EMPTY];
         let mut history = [0; HEADER + 2];
-        let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
+        let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, 0).unwrap();
         let mut old = SharedSnapshot::new(&topic).unwrap();
         old.step(&topic).unwrap();
         // Even a misleading creation time cannot make Ready(0) eligible.

@@ -18,10 +18,9 @@ fn reconnect_after_rotation_preserves_existing_readers() {
     writer
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
-    let mut slots = [Slot::default()];
-    let mut arena = [0; 4];
+    let mut slots = [Slot::EMPTY];
     let mut ring = [0; HEADER + 2];
-    let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 4, &mut ring, now()).unwrap();
     std::thread::scope(|scope| {
         let (stop, rx) = std::sync::mpsc::channel::<()>();
         scope.spawn(move || {
@@ -93,10 +92,9 @@ fn stalled_socket_does_not_hold_up_a_shared_join_or_live_delivery() {
     // Leave the first socket unread for a 16 MiB image and one live mutation.
     const KEYS: usize = 256;
     const SIZE: usize = hermes_linux::MAX_FRAME - HEADER - 4;
-    let mut slots = vec![Slot::default(); KEYS];
-    let mut arena = vec![0; KEYS * (SIZE + 4)];
+    let mut slots = (0..KEYS).map(|_| Slot::EMPTY).collect::<Vec<_>>();
     let mut ring = [0; HEADER + 4];
-    let mut log = Log::new(&mut slots, &mut arena, now()).unwrap();
+    let mut log = Log::new(&mut slots, std::alloc::System, KEYS * (SIZE + 4), now()).unwrap();
     let value = vec![42; SIZE];
     for key in 0..KEYS as u32 {
         log.put(&key.to_be_bytes(), &value, u64::MAX).unwrap();

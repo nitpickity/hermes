@@ -7,7 +7,7 @@ const RATE: usize = 10;
 const START: u64 = 100;
 
 // Assign the same deadline to each batch. Average turnover stays at RATE.
-fn publish(topic: &mut Topic<'_>, model: &mut Model, interval: usize) {
+fn publish(topic: &mut Topic<'_, std::alloc::System>, model: &mut Model, interval: usize) {
     let key = model.head() as u32;
     let value = !key;
     let batch = key as usize / (RATE * interval);
@@ -21,7 +21,7 @@ fn publish(topic: &mut Topic<'_>, model: &mut Model, interval: usize) {
 
 // These schedules deliver whole frames. Stop at the first failed local write.
 // The validator has already accepted its sequence and must be discarded on failure.
-fn apply(session: &mut Session, log: &mut Log<'_>) -> Result<(), (u64, Error)> {
+fn apply(session: &mut Session, log: &mut Log<'_, std::alloc::System>) -> Result<(), (u64, Error)> {
     let mut input = session.input.as_slice();
     while !input.is_empty() {
         let (frame, rest) = Frame::decode(input).unwrap().unwrap();
@@ -47,7 +47,7 @@ fn apply(session: &mut Session, log: &mut Log<'_>) -> Result<(), (u64, Error)> {
     Ok(())
 }
 
-fn check(log: &Log<'_>, model: &Model, seq: u64, now: u64) {
+fn check(log: &Log<'_, std::alloc::System>, model: &Model, seq: u64, now: u64) {
     let expected = model.at_time(seq, now);
     assert_eq!(log.len(), expected.len());
     for (key, (value, deadline)) in expected {
@@ -66,10 +66,16 @@ fn simulate(
 ) -> Result<(), (u64, Error)> {
     let batch = RATE * interval;
     let ring_bytes = batch * PUT_BYTES;
-    let mut source_slots = vec![Slot::default(); LIVE];
-    let mut source_bytes = vec![0; LIVE * 8];
+    let mut source_slots = (0..LIVE).map(|_| Slot::EMPTY).collect::<Vec<_>>();
     let mut ring = vec![0; ring_bytes];
-    let mut topic = Topic::new(&mut source_slots, &mut source_bytes, &mut ring, START).unwrap();
+    let mut topic = Topic::new(
+        &mut source_slots,
+        std::alloc::System,
+        LIVE * 8,
+        &mut ring,
+        START,
+    )
+    .unwrap();
     let mut model = Model {
         now: START,
         ..Model::default()
@@ -78,10 +84,9 @@ fn simulate(
         publish(&mut topic, &mut model, interval);
     }
 
-    let mut slots = vec![Slot::default(); slots];
-    let mut bytes = vec![0; bytes];
+    let mut slots = (0..slots).map(|_| Slot::EMPTY).collect::<Vec<_>>();
     let mut local = START.checked_add_signed(offset).unwrap();
-    let mut view = Log::new(&mut slots, &mut bytes, local).unwrap();
+    let mut view = Log::new(&mut slots, std::alloc::System, bytes, local).unwrap();
     let mut stats = Stats::default();
     let mut session = Session::join(&topic, &model, mode, 2 * LIVE, &mut stats);
     // Pause before Ready. The first batch is live for an image and replay for a scan.
@@ -104,7 +109,8 @@ fn simulate(
             check(&view, &model, seq - 1, local);
             // Reuse the same buffers and clock. A fresh snapshot omits keys
             // already expired at the source, even if the receiver is behind.
-            view = Log::new(&mut slots, &mut bytes, local).unwrap();
+            drop(view);
+            view = Log::new(&mut slots, std::alloc::System, bytes, local).unwrap();
             session = Session::join(&topic, &model, mode, 2 * LIVE, &mut stats);
             session.collect(&topic, &model, ring_bytes, usize::MAX, &mut stats);
             apply(&mut session, &mut view).unwrap();

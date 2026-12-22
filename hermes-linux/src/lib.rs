@@ -1,7 +1,9 @@
 #![deny(unsafe_code)]
 #![cfg(target_os = "linux")]
 
+mod arena;
 mod broker;
+use arena::Arena;
 pub use broker::run;
 
 use hermes_broker::{HEADER, Slot, Subscription, Topic, TopicError};
@@ -20,10 +22,10 @@ const MAX_SUBSCRIBERS: usize = 512;
 const SNAPSHOT_CHUNK: usize = 256 * 1024;
 const SCAN_STEPS: usize = 256;
 
-fn buffer<T: Default + Clone>(len: usize) -> io::Result<Vec<T>> {
+fn buffer<T: Default>(len: usize) -> io::Result<Vec<T>> {
     let mut buf = Vec::new();
     buf.try_reserve_exact(len)?;
-    buf.resize(len, T::default());
+    buf.resize_with(len, T::default);
     Ok(buf)
 }
 
@@ -81,7 +83,11 @@ impl<S: Read + Write> Publisher<S> {
         })
     }
 
-    fn service(&mut self, topic: &mut Topic<'_>, budget: usize) -> bool {
+    fn service(
+        &mut self,
+        topic: &mut Topic<'_, impl core::alloc::Allocator + Copy>,
+        budget: usize,
+    ) -> bool {
         if !self.state.pending().is_empty() {
             return keep(self.flush_ack())
                 && !(self.state.is_closed() && self.state.pending().is_empty());
@@ -120,7 +126,7 @@ thread_local! {
 }
 
 impl SharedSnapshot {
-    fn new(topic: &Topic<'_>) -> io::Result<Self> {
+    fn new(topic: &Topic<'_, impl core::alloc::Allocator + Copy>) -> io::Result<Self> {
         let limit = topic.ready_bound().ok_or(io::ErrorKind::OutOfMemory)?;
         let mut bytes = Vec::new();
         #[cfg(test)]
@@ -142,7 +148,10 @@ impl SharedSnapshot {
         })
     }
 
-    fn step(&mut self, topic: &Topic<'_>) -> Result<(), TopicError> {
+    fn step(
+        &mut self,
+        topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
+    ) -> Result<(), TopicError> {
         let end = self
             .state
             .used()
@@ -193,7 +202,7 @@ impl Subscriber {
 
     fn write_resumable(
         &mut self,
-        topic: &Topic<'_>,
+        topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
         snapshot: Option<&SharedSnapshot>,
         budget: usize,
     ) -> io::Result<()> {
@@ -233,7 +242,7 @@ fn keep<T>(result: io::Result<T>) -> bool {
 pub fn serve(
     incoming: TcpListener,
     outgoing: TcpListener,
-    topic: &mut Topic<'_>,
+    topic: &mut Topic<'_, impl core::alloc::Allocator + Copy>,
     running: impl Fn() -> bool,
 ) -> io::Result<()> {
     broker::serve_ready(

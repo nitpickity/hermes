@@ -127,7 +127,11 @@ impl Workers {
             .sum()
     }
 
-    pub(super) fn handoff(&mut self, clients: &mut Vec<Subscriber>, topic: &Topic<'_>) {
+    pub(super) fn handoff(
+        &mut self,
+        clients: &mut Vec<Subscriber>,
+        topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
+    ) {
         let mut i = 0;
         'handoff: while i < clients.len() {
             let Some(reader) = clients[i].state.continuation() else {
@@ -192,7 +196,10 @@ impl Workers {
         100
     }
 
-    pub(super) fn distribute(&mut self, topic: &Topic<'_>) -> bool {
+    pub(super) fn distribute(
+        &mut self,
+        topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
+    ) -> bool {
         // A busy worker leaves its backlog in the ring. Never make another
         // copy just to retry a full queue. Workers at the same position share
         // the next chunk even when another worker is behind.
@@ -248,7 +255,7 @@ impl Worker {
 
 fn stage<'a>(
     pool: &'a mut [Batch],
-    topic: &Topic<'_>,
+    topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
     reader: &mut Subscription,
 ) -> Option<&'a Batch> {
     let batch = pool.iter_mut().find(|b| Arc::strong_count(b) == 1)?;
@@ -660,10 +667,9 @@ mod tests {
         output.receive(Message::Data(Arc::new(frame.clone())), &state);
         assert_eq!(output.peers.len(), 1);
         let mut recovering = recv.try_recv().unwrap();
-        let mut slots = [Slot::default()];
-        let mut arena = [0; 2];
+        let mut slots = [Slot::EMPTY];
         let mut ring = [0; HEADER];
-        let topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
+        let topic = Topic::new(&mut slots, std::alloc::System, 2, &mut ring, 0).unwrap();
         while !recovering.state.waiting() {
             recovering.write_resumable(&topic, None, 5).unwrap();
         }
@@ -701,10 +707,9 @@ mod tests {
 
     #[test]
     fn workers_share_one_batch_even_across_a_ring_wrap() {
-        let mut slots = [Slot::default()];
-        let mut arena = [0; 2];
+        let mut slots = [Slot::EMPTY];
         let mut ring = [0; HEADER + 5];
-        let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
+        let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut ring, 0).unwrap();
         topic.put(b"k", b"a", 9).unwrap();
         let mut join = topic.subscribe();
         while !join.is_ready() {
@@ -762,10 +767,9 @@ mod tests {
 
     #[test]
     fn full_fifo_and_busy_worker_resume_in_order_without_another_publish() {
-        let mut slots = [Slot::default()];
-        let mut arena = [0; 2];
+        let mut slots = [Slot::EMPTY];
         let mut ring = [0; 2 * (HEADER + 2)];
-        let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
+        let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut ring, 0).unwrap();
         let mut join = topic.subscribe();
         topic.read(&mut join, &mut [0; HEADER]).unwrap();
         let mut workers = Workers::default();
@@ -865,10 +869,9 @@ mod tests {
                 code /= actions.len();
                 action
             });
-            let mut slots = [Slot::default()];
-            let mut arena = [0; 2];
+            let mut slots = [Slot::EMPTY];
             let mut history = [0; HEADER + 2];
-            let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
+            let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, 0).unwrap();
             let (socket, mut reader) = pair();
             let mut clients = vec![Subscriber::live(socket, &topic)];
             let mut workers = Workers::start(&limits).unwrap();
@@ -953,10 +956,9 @@ mod tests {
         send.try_send(Message::Join(old, None)).unwrap();
         state.busy.store(true, Ordering::Release);
         // Suspend the worker until an actual overflow occurs.
-        let mut slots = [Slot::default(); 1];
-        let mut arena = [0; 2];
+        let mut slots = [Slot::EMPTY; 1];
         let mut ring = [0; HEADER + 2];
-        let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
+        let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut ring, 0).unwrap();
         let mut join = topic.subscribe();
         topic.read(&mut join, &mut [0; HEADER]).unwrap();
         let mut workers = Workers {

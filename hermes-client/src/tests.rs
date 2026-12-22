@@ -50,9 +50,8 @@ fn invalid_reply_leaves_remaining_outcomes_unknown() {
 
 #[test]
 fn repeated_resyncs_replace_the_whole_view_only_at_ready() {
-    let mut slots = [Slot::default(); 4];
-    let mut buf = [0; 8];
-    let mut subscriber = Subscriber::new(&mut slots, &mut buf, 0).unwrap();
+    let mut slots = [Slot::EMPTY; 4];
+    let mut subscriber = Subscriber::new(&mut slots, std::alloc::System, 8, 0).unwrap();
     subscriber.apply(put(1, b"a")).unwrap();
     subscriber.apply(put(2, b"b")).unwrap();
     assert!(subscriber.is_empty());
@@ -82,9 +81,8 @@ fn repeated_resyncs_replace_the_whole_view_only_at_ready() {
 
 #[test]
 fn both_views_expire_while_waiting_for_ready() {
-    let mut slots = [Slot::default(); 2];
-    let mut buf = [0; 4];
-    let mut subscriber = Subscriber::new(&mut slots, &mut buf, 0).unwrap();
+    let mut slots = [Slot::EMPTY; 2];
+    let mut subscriber = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
     subscriber.apply(put(1, b"a")).unwrap();
     subscriber.apply(Frame::Ready { head: 1 }).unwrap();
     subscriber.advance(1).unwrap();
@@ -98,9 +96,8 @@ fn both_views_expire_while_waiting_for_ready() {
 
 #[test]
 fn failed_replacement_cannot_be_exposed_and_reconnect_starts_empty() {
-    let mut slots = [Slot::default(); 2];
-    let mut buf = [0; 4];
-    let mut subscriber = Subscriber::new(&mut slots, &mut buf, 0).unwrap();
+    let mut slots = [Slot::EMPTY; 2];
+    let mut subscriber = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
     subscriber.apply(put(1, b"a")).unwrap();
     subscriber.apply(Frame::Ready { head: 1 }).unwrap();
     subscriber.advance(1).unwrap();
@@ -116,16 +113,16 @@ fn failed_replacement_cannot_be_exposed_and_reconnect_starts_empty() {
     );
     assert_eq!(subscriber.get(b"a"), Some(&b"v"[..]));
     assert_eq!(subscriber.head(), Some(1));
-    let mut fresh = Subscriber::new(&mut slots, &mut buf, 1).unwrap();
+    drop(subscriber);
+    let mut fresh = Subscriber::new(&mut slots, std::alloc::System, 4, 1).unwrap();
     fresh.apply(Frame::Ready { head: 0 }).unwrap();
     assert!(fresh.is_empty());
 }
 
 #[test]
 fn live_gap_is_terminal() {
-    let mut slots = [Slot::default(); 2];
-    let mut buf = [0; 4];
-    let mut subscriber = Subscriber::new(&mut slots, &mut buf, 0).unwrap();
+    let mut slots = [Slot::EMPTY; 2];
+    let mut subscriber = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
     subscriber.apply(Frame::Ready { head: 1 }).unwrap();
     assert_eq!(
         subscriber.apply(put(3, b"x")),
@@ -138,9 +135,8 @@ fn live_gap_is_terminal() {
 
 #[test]
 fn failed_live_put_keeps_the_last_visible_head_and_value() {
-    let mut slots = [Slot::default(); 2];
-    let mut buf = [0; 4];
-    let mut subscriber = Subscriber::new(&mut slots, &mut buf, 0).unwrap();
+    let mut slots = [Slot::EMPTY; 2];
+    let mut subscriber = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
     subscriber.apply(put(1, b"a")).unwrap();
     subscriber.apply(Frame::Ready { head: 1 }).unwrap();
     assert_eq!(
@@ -155,9 +151,8 @@ fn failed_live_put_keeps_the_last_visible_head_and_value() {
 
 #[test]
 fn resync_uses_current_time_and_a_reversed_clock_is_retryable() {
-    let mut slots = [Slot::default(); 2];
-    let mut bytes = [0; 4];
-    let mut client = Subscriber::new(&mut slots, &mut bytes, 0).unwrap();
+    let mut slots = [Slot::EMPTY; 2];
+    let mut client = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
     client.apply(put(1, b"a")).unwrap();
     client.apply(Frame::Ready { head: 1 }).unwrap();
     client.advance(9).unwrap();
@@ -184,9 +179,8 @@ fn resync_uses_current_time_and_a_reversed_clock_is_retryable() {
 
 #[test]
 fn failed_resync_at_sequence_limit_preserves_the_expiring_view() {
-    let mut slots = [Slot::default(); 2];
-    let mut bytes = [0; 4];
-    let mut client = Subscriber::new(&mut slots, &mut bytes, 0).unwrap();
+    let mut slots = [Slot::EMPTY; 2];
+    let mut client = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
     client.apply(Frame::Ready { head: u64::MAX - 1 }).unwrap();
     client.apply(put(u64::MAX, b"a")).unwrap();
     client.apply(Frame::Resync).unwrap();
@@ -208,9 +202,8 @@ fn failed_resync_at_sequence_limit_preserves_the_expiring_view() {
 
 #[test]
 fn live_sequence_cannot_wrap() {
-    let mut slots = [Slot::default(); 2];
-    let mut bytes = [0; 4];
-    let mut client = Subscriber::new(&mut slots, &mut bytes, 0).unwrap();
+    let mut slots = [Slot::EMPTY; 2];
+    let mut client = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
     client.apply(Frame::Ready { head: u64::MAX }).unwrap();
     assert_eq!(
         client.apply(put(0, b"a")),

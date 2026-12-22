@@ -2,10 +2,9 @@ use hermes_core::{Entry, Error::*, Log, Slot};
 use std::collections::HashMap;
 
 #[test]
-fn replacement_in_a_full_arena_is_atomic() {
-    let mut slots = [Slot::default(); 2];
-    let mut bytes = [0; 4];
-    let mut log = Log::new(&mut slots, &mut bytes, 10).unwrap();
+fn replacement_at_the_live_byte_limit_is_atomic() {
+    let mut slots = [Slot::EMPTY; 2];
+    let mut log = Log::new(&mut slots, std::alloc::System, 4, 10).unwrap();
     assert_eq!(log.put(b"A", b"x", 90), Ok(1));
     assert_eq!(log.put(b"B", b"y", 20), Ok(2));
     assert_eq!(log.put(b"C", b"zzzzz", 30), Err(KeysFull));
@@ -31,9 +30,8 @@ fn replacement_in_a_full_arena_is_atomic() {
 
 #[test]
 fn churn_matches_a_map_sorted_by_last_write() {
-    let mut slots = [Slot::default(); 8];
-    let mut bytes = [0; 40];
-    let mut log = Log::new(&mut slots, &mut bytes, 0).unwrap();
+    let mut slots = [Slot::EMPTY; 8];
+    let mut log = Log::new(&mut slots, std::alloc::System, 40, 0).unwrap();
     let mut map = HashMap::<&[u8], Entry>::new();
     let (mut head, mut now) = (0, 0);
     let mut seed = 42u64;

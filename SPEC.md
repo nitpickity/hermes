@@ -40,47 +40,56 @@ fn since(&self, after: u64) -> impl Iterator<Item = Entry<'_>>;
   an absent key returns `None` without advancing the sequence.
 - `advance` rejects earlier times with `TimeReversed`. Equal time is a no-op.
   Advancing past any number of deadlines removes all entries due at or before
-  the new time and releases their capacity. Expiration consumes no sequence:
-  the original publication already supplied the deadline.
+  the new time and releases their capacity. Expiration consumes no sequence.
+  The original publication already supplied the deadline.
 - `len` counts live keys. `get` returns the live entry or `None`.
 - `iter` yields all live entries in strictly increasing sequence order.
   `since(after)` yields the same entries with `seq > after`, in the same order.
   `since(0)` is a full snapshot. A cursor at or beyond `head()` yields nothing.
 
-Entries and iterators borrow the log. A shared borrow gives a stable snapshot:
-read `head()` and iterate under that borrow. Mutation requires exclusive access.
+Entries and iterators borrow the log. For a stable snapshot, read
+`head()` and iterate under the same shared borrow. Mutation requires exclusive access.
 A consumer replacing its state from a snapshot must drop keys missing from it.
 Applying `since` alone to an older copy can leave deleted keys behind.
 
 ## Capacity and failure
 
-Hermes Core v0.1 targets 32-bit and 64-bit pointer widths.
+Hermes Core targets 32-bit and 64-bit pointer widths.
 
-The core uses `core` only: no `std`, `alloc`, dependencies or unsafe code.
-Construction borrows caller-owned storage for the log's lifetime and rejects
-invalid layouts with `InvalidStorage`. No operation allocates, performs I/O,
-reads a clock or requires stack space proportional to the input or log size.
+The library uses `core` only. `Log::new` borrows caller-owned slots and
+accepts a copyable `core::alloc::Allocator` handle, such as a shared
+reference to a pool. More than `u32::MAX` slots returns `InvalidStorage`.
+Zero slots are valid. The log reads no clock and performs no I/O.
+Stack space is independent of input and log size.
 
-A valid log has two fixed limits: live key count and total live payload bytes.
-Each entry costs one slot and exactly `key.len() + value.len()` payload bytes.
-Metadata is budgeted separately. Check the **resulting** state, crediting the
-old entry before charging its replacement. Exact fits succeed. Fragmentation
-must not cause failure, even if satisfying a write requires moving bytes.
+`Log::new(slots, heap, max_bytes, now)` holds at most `slots.len()` keys
+and at most `max_bytes` live payload bytes. Each entry counts as one slot
+and `key.len() + value.len()` logical bytes. Credit the previous version
+before checking its replacement against the limit. Metadata, spare block
+capacity and allocator overhead are separate from logical bytes.
+
+The allocator controls the physical limit. The combined length of one
+key and value must fit in `u32` and a valid byte layout. Growth can
+require room for both versions. Size classes or fragmentation can cause
+allocation failure below the logical limit. An empty key with an empty
+value requires no block. Expired publications require no allocation.
 
 For `put` and `delete`, check failures in this order:
 
 1. `SequenceExhausted` if a required sequence would exceed `u64::MAX`.
 2. `KeysFull` if the resulting key count exceeds its limit.
-3. `BytesFull` if the resulting payload exceeds its limit.
+3. `BytesFull` if the resulting payload exceeds its limit or a required
+   allocation fails.
 
-Sequences, offsets and capacity calculations never wrap. Every error preserves the previous observable state,
-including time, sequence, entries, order and available capacity. The log never
-silently evicts a live entry. At sequence exhaustion reads, `advance` and
+Sequences and capacity calculations never wrap. Every error preserves
+time, sequence, entries, order and ownership of existing blocks.
+The log never silently evicts a live entry. At sequence exhaustion reads, `advance` and
 removal of absent keys still work.
 
 ## Example
 
-At time 10, with two slots and four payload bytes:
+This example starts at time 10 with two slots, a four-byte limit and
+sufficient physical space. Replacing A gets credit for its old bytes.
 
 | Operation | Result | Live entries in order |
 |---|---|---|
@@ -96,19 +105,22 @@ No earlier version of A can reappear.
 
 ## Storage invariants
 
-- Slot count and arena length fit in `u32`. The sentinel `u32::MAX` is
+- The slot count fits in `u32`. The sentinel `u32::MAX` is
   outside the range of valid slot indices.
 - Every live slot appears once in publication order and once in its hash
   bucket. All other slots are free. A free slot has sequence zero, including
   after storage reuse. A scan must never read its payload.
-- Live payloads lie inside the arena, in publication order, without
-  overlap. Their combined length equals the live byte count.
-- Packing moves bytes left. The packed prefix ends before or at the next
-  unread payload. A replacement releases its own slot and bytes before
-  the new payload is appended.
+- Live payloads do not overlap. Their combined length equals the live byte
+  count. Allocator-backed blocks stay valid until released. Replacing a
+  key never moves another key's bytes.
 - The next expiry check can run early. It must never run later than
   the earliest live deadline.
 
+Dropping a log releases its live blocks. `into_storage()` consumes the log,
+releases the blocks and returns the slots, allocator handle and byte limit.
+
+The [allocator tests](hermes-core/tests/allocator.rs) cover exhaustion,
+reuse and the interaction between physical and logical limits.
 The [structural tests](hermes-core/src/log/tests.rs) check internal state.
 The [storage tests](hermes-core/tests/storage.rs) check observable behaviour
 against a reference map.
@@ -118,5 +130,5 @@ against a reference map.
 Aim for expected constant-time lookup, insertion, replacement and removal,
 excluding hashing, comparing and moving bytes. Aim for linear snapshot traversal
 and `since` work proportional to the number of surviving matches plus one.
-Measure payload relocation and expiration pauses separately from steady-state
+Measure allocation and expiration pauses separately from steady-state
 writes. These are performance targets, not correctness requirements.

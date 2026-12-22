@@ -40,9 +40,9 @@ fn main() -> io::Result<()> {
 }
 
 fn watch(key: &str, address: &str) -> io::Result<()> {
-    let mut slots = vec![Slot::default(); 2 * 100_000];
-    let mut arena = vec![0; 2 * (64 << 20)];
-    let mut subscriber = Subscriber::new(&mut slots, &mut arena, 0).map_err(invalid)?;
+    let mut slots = (0..2 * 100_000).map(|_| Slot::EMPTY).collect::<Vec<_>>();
+    let mut subscriber =
+        Subscriber::new(&mut slots, std::alloc::System, 2 * (64 << 20), 0).map_err(invalid)?;
     let socket = TcpStream::connect(address)?;
     socket.set_read_timeout(Some(Duration::from_secs(1)))?;
     let mut reader = Reader::new(socket);

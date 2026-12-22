@@ -13,6 +13,12 @@ on errors. A new invocation can serve the same topic with new listeners.
 It starts with fresh connections and delivery state. The CLI owns its
 topic in RAM and loses that state on process exit.
 
+The CLI uses one bounded jemalloc arena. Both the physical mapping and
+the sum of live key and value lengths are limited by `--arena`. A write
+may be rejected below that limit. The limit excludes slots, external
+allocator metadata, history and I/O buffers. Allocation failure rejects
+the command and preserves the existing entry and stream.
+
 ## Publication
 
 A publisher connection alternates between reading commands and draining
@@ -133,6 +139,9 @@ guarantee is implied.
 
 Run `cargo test --workspace --all-targets` with loopback TCP available.
 
+- [Arena tests](src/arena.rs) exhaust the payload mapping, check the
+  range and contents of accepted entries, replace a value at capacity
+  and reuse the blocks after expiry.
 - [Publisher tests](src/tests.rs) compare the expected replies, live bytes
   and final state at every two-part split of five malformed streams, with
   retryable failures and one-byte writes. Failed acknowledgements include

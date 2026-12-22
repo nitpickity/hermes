@@ -88,7 +88,7 @@ struct Session {
 
 impl Session {
     fn join(
-        topic: &Topic<'_>,
+        topic: &Topic<'_, std::alloc::System>,
         model: &Model,
         mode: Mode,
         step_budget: usize,
@@ -174,7 +174,7 @@ impl Session {
 
     fn transfer(
         &mut self,
-        topic: &Topic<'_>,
+        topic: &Topic<'_, std::alloc::System>,
         model: &Model,
         ring: usize,
         budget: usize,
@@ -192,7 +192,7 @@ impl Session {
     // Both the reference map and the bounded view consume this byte stream.
     fn collect(
         &mut self,
-        topic: &Topic<'_>,
+        topic: &Topic<'_, std::alloc::System>,
         model: &Model,
         ring: usize,
         budget: usize,
@@ -265,10 +265,9 @@ impl Session {
 }
 
 fn run(mode: Mode, ring_bytes: usize, trace: &[Action]) -> [Stats; 2] {
-    let mut slots = [Slot::default(); KEYS];
-    let mut arena = [0; KEYS * 8];
+    let mut slots = [Slot::EMPTY; KEYS];
     let mut ring = vec![0; ring_bytes];
-    let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
+    let mut topic = Topic::new(&mut slots, std::alloc::System, KEYS * 8, &mut ring, 0).unwrap();
     let mut model = Model {
         check_each_view: true,
         ..Model::default()
@@ -470,10 +469,9 @@ fn overrun_during_replay_discards_partial_input() {
 
 #[test]
 fn short_buffer_does_not_skip_entries_or_ready() {
-    let mut slots = [Slot::default()];
-    let mut arena = [0; 2];
+    let mut slots = [Slot::EMPTY];
     let mut ring = [0; PUT_BYTES];
-    let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut ring, 0).unwrap();
     topic.put(b"k", b"v", 9).unwrap();
     let mut join = topic.subscribe();
     let mut buf = [0; PUT_BYTES];

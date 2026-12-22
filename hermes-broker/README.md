@@ -1,9 +1,9 @@
 # Hermes broker
 
 `hermes-broker` implements the wire protocol on top of a single-writer
-[topic](../hermes-core/TOPIC.md). It is `no_std` and uses no allocator,
-unsafe code, sockets, clock reads or runtime. The [Linux host](../hermes-linux)
-uses it as its only runtime dependency.
+[topic](../hermes-core/TOPIC.md). The topic uses the host’s allocator.
+The broker crate uses `no_std` and has no unsafe code, sockets or clock reads.
+The [Linux CLI](../hermes-linux) supplies a bounded jemalloc arena.
 
 Run the [in-memory example](examples/memory.rs) with a real client, fragmented
 input, short writes and explicit expiry.
@@ -17,7 +17,8 @@ cargo run -p hermes-broker --example memory
 Keep one `Topic` and one state object per admitted connection. The host
 maps those objects to its own handles. Dropping a connection drops only
 that session. The host owns admission limits, scheduling, clocks and the
-shutdown deadline. Use fixed-length buffers such as `&mut [u8]` or `Vec<u8>`.
+shutdown deadline. Supply a [topic allocator](../hermes-core/README.md#caller-provided-allocator)
+for live entries. Use fixed-length connection buffers such as `&mut [u8]` or `Vec<u8>`.
 Serialize mutations and call `topic.advance(unix_seconds)` even when idle.
 
 ### Publishers

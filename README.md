@@ -5,9 +5,10 @@ each key**. A subscriber builds a complete view, then follows ordered changes.
 For example, a dashboard can reconnect and recover the latest reading from
 each sensor even if it missed intermediate readings.
 
-All three libraries are **`no_std`, allocation-free and free of unsafe code**.
-They have **zero external dependencies**. The host supplies storage, time and
-transport, so the same protocol runs in memory or over a network.
+All three libraries are **`no_std`** and use only Rust’s `core` and workspace
+crates. The host supplies an [allocator](hermes-core/README.md#caller-provided-allocator),
+metadata slots, time and transport. The total live key and value length is
+**at most the configured byte limit**. Allocation can fail sooner.
 
 ```text
 Writer       put A=1   put A=2   put B=3   delete A   put B=4
@@ -47,8 +48,8 @@ outcome unknown. Restarting the Linux server loses the topic.
 | [hermes-broker](hermes-broker/README.md) | Publisher and subscriber sessions, shared snapshots and recovery | `hermes-core` |
 
 The [Linux host](hermes-linux/README.md) adds TCP, allocation, clocks and
-scheduling. Its only runtime dependency is `hermes-broker`. A different host
-can use that same library with its own transport and runtime.
+scheduling. Its CLI uses a [fixed jemalloc arena](hermes-linux/README.md#sizing).
+Other hosts can supply their own allocator and transport.
 
 ## Correctness and verification
 
@@ -57,13 +58,16 @@ and [Linux host contract](hermes-linux/SPEC.md) spell out the guarantees
 and their assumptions. Tests compare storage and subscriber behavior with
 independent reference models and exercise short writes, lag and recovery.
 
-The [formal verification plan](PLAN.md#formal-verification) targets the
-core storage invariants and freedom from panics. That proof is still open.
-The current tests cover bounded cases.
+The [implementation status](PLAN.md) summarizes coverage and limits.
 
 ## Try it
 
-Run the [socket-free broker and client](hermes-broker/examples/memory.rs) on any host.
+Use Rust 1.100 or later. The workspace pins 1.100.0 via
+[`rust-toolchain.toml`](rust-toolchain.toml). The Linux host and workspace
+tests also need the jemalloc 5 shared library, `libjemalloc.so.2`.
+
+Run the [socket-free broker and client](hermes-broker/examples/memory.rs)
+with the system allocator.
 
 ```sh
 cargo run -p hermes-broker --example memory

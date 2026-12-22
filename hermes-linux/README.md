@@ -3,8 +3,9 @@
 `hermes-linux` supplies sockets, scheduling, allocation and clocks for the
 [Sans-I/O broker](../hermes-broker/README.md). The executable is named `hermes-broker`.
 
-Run from the workspace root on Linux. Use a trusted network. Traffic is
-plaintext and unauthenticated. A successful acknowledgement means the
+Use Rust 1.100 or later and the system jemalloc 5 shared library
+(`libjemalloc.so.2`). Run from the workspace root on Linux. Use a trusted
+network. Traffic is plaintext and unauthenticated. A successful acknowledgement means the
 mutation was accepted in RAM. Stopping the process loses all state.
 
 ```sh
@@ -16,18 +17,19 @@ The broker uses the [Hermes wire format](../hermes-client/README.md#wire-format)
 and `--subscribe IP:PORT` to change the listeners. Port zero selects a free
 port. The broker prints both addresses on stderr.
 
-The [demo](examples/demo.rs) runs this same broker on ephemeral ports with
-one publisher and two subscribers. Run `cargo run -p hermes-linux --example demo`
+The [demo](examples/demo.rs) embeds the broker with the system allocator.
+One publisher and two subscribers connect on ephemeral ports. Run `cargo run -p hermes-linux --example demo`
 to check the full exchange. To embed the broker, `hermes_linux::serve`
 takes two bound listeners, `&mut Topic` and a shutdown predicate. The caller
 keeps the topic after shutdown or an error. See the [broker contract](SPEC.md).
-It uses the default I/O limits. The CLI also offers startup configuration.
+The embedded host uses the supplied topic’s allocator and the default I/O
+limits. The CLI also offers startup configuration.
 
 ## Recovering without reconnecting
 
 All broker subscribers must understand Resync. There is no negotiation.
-Upgrade older readers before switching brokers. In two terminals, start
-the broker and the [example reader](examples/resync.rs).
+Start the broker and the [example reader](examples/resync.rs) in separate
+terminals.
 
 ```sh
 cargo run --release --bin hermes-broker
@@ -37,8 +39,8 @@ cargo run --release -p hermes-linux --example resync
 When a live reader loses its place, the broker finishes any partially
 sent frame, sends Resync, and stages a replacement snapshot on the same TCP
 connection. Resync is tag 4 followed by 24 zero bytes. Publishers cannot
-send it. The core decoder returns `Frame::Resync`. A worker returns the socket to the writer while
-keeping its connection slot. Recovery never clears the source log.
+send it. The core decoder returns `Frame::Resync`. A worker returns
+the socket to the writer while keeping its connection slot. Recovery never clears the source log.
 
 For example, if the client last saw sequence 101 and missed a deletion,
 a recovery might look like this.
@@ -102,9 +104,7 @@ acknowledgements remain independent of subscriber delivery.
 
 ## Scheduling
 
-One writer owns one topic. The broker [uses Linux `poll`](benchmarks/README.md#why-the-broker-uses-poll)
-because each broadcast needs every live socket. Edge-triggered epoll saved
-idle CPU but showed no consistent advantage during active fanout.
+One writer owns one topic. The broker uses Linux `poll` for socket readiness.
 
 Each thread visits its connections once per turn, so scanning costs grow with
 connection count, including idle connections. Sockets request write readiness
@@ -143,7 +143,7 @@ All sizes below are decimal byte counts. Connection and slot limits are counts.
 | `--io-workers` | 1 | Outbound workers, from one to the subscriber limit |
 | `--io-queue` | 64 | FIFO capacity in messages and history capacity in chunks per worker |
 | `--slots` | 100000 | Maximum live keys |
-| `--arena` | 67108864 | Key and value storage |
+| `--arena` | 67108864 | Upper bound in bytes for the payload arena |
 | `--ring` | 16777216 | Encoded live history |
 | `--frame` | 65536 | Largest publication including the 25-byte header |
 | `--publishers` | 32 | Concurrent publishing sockets |
@@ -151,11 +151,20 @@ All sizes below are decimal byte counts. Connection and slot limits are counts.
 | `--receive` | 262144 | Buffer per connected publisher |
 | `--budget` | 131072 | Maximum bytes per publisher read or subscriber write per turn |
 
+The CLI gives the writer a private jemalloc arena and thread cache. The
+[extent hooks](src/arena.rs) supply memory from one anonymous mapping of
+`--arena` bytes. Each key shares a block with its value. Live keys and
+values total **at most `--arena` bytes**. Arena metadata, alignment, size classes, fragmentation and temporary
+space for growth can cause earlier rejection. The broker tests allocation
+of a maximum payload before binding sockets. Startup fails if either the
+arena or that allocation cannot be created. Budget the slot table (80 bytes
+per slot here on x86-64) and external jemalloc metadata separately.
+
 The largest frame must fit the ring and receive buffer. Its payload must
 fit the arena. Each publisher also reserves one reply byte per minimum
-frame in its receive buffer. A join can reserve an additional arena plus
-ring plus 25 bytes per live key and one Ready header. Allow space for the
-slot table, connection metadata and kernel buffers as well.
+frame in its receive buffer. A shared join snapshot can reserve up to
+`live_bytes + (live_keys + 1) × 25 + ring_capacity` bytes at scan start.
+Budget separately for connection metadata and kernel buffers.
 
 The shared pool reserves space for
 `1 + workers × (queue + 1)` chunks at startup. Each holds up to
@@ -167,7 +176,7 @@ writer owns the last reference. Also allow for thread stacks, kernel
 socket memory and queue metadata.
 
 A budget smaller than a frame splits I/O across turns. A completed frame
-still applies atomically. Storage compaction, expiry and processing a batch
+still applies atomically. Allocation, expiry and processing a batch
 can affect latency. The byte budget provides no wall-clock guarantee.
 
 ## Loopback benchmark
@@ -186,4 +195,4 @@ have few samples. These measurements include Python client and loopback
 overhead. Use them for local comparisons.
 
 For validated live delivery, CPU measurements, stalled readers and reconnect
-bursts, see the [Rust scaling benchmark and results](benchmarks/README.md).
+bursts, see the [Rust scaling benchmark](benchmarks/README.md).

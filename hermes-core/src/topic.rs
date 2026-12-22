@@ -2,10 +2,11 @@ use crate::log::{Scan, Step};
 use crate::ring::{Cursor, Ring};
 use crate::wire::{Header, Tag, frame_fits};
 use crate::{Error, Frame, HEADER, Log, Slot};
+use core::alloc::Allocator;
 
 /// One writer, one encoded byte stream. No subscriber registry.
-pub struct Topic<'a> {
-    log: Log<'a>,
+pub struct Topic<'a, A: Allocator + Copy> {
+    log: Log<'a, A>,
     ring: Ring<'a>,
 }
 
@@ -39,25 +40,25 @@ pub enum TopicError {
     InvalidProgress,
 }
 
-impl<'a> Topic<'a> {
+impl<'a, A: Allocator + Copy> Topic<'a, A> {
     /// Create an empty topic. History must fit at least one [`HEADER`].
     /// Size it for the largest frame and the updates readers may fall behind.
     pub fn new(
-        slots: &'a mut [Slot],
-        arena: &'a mut [u8],
+        slots: &'a mut [Slot<A>],
+        heap: A,
+        max_bytes: usize,
         history: &'a mut [u8],
         now: u64,
     ) -> Result<Self, TopicError> {
         let ring = Ring::new(history)?;
-        let log = Log::new(slots, arena, now).map_err(TopicError::Storage)?;
+        let log = Log::new(slots, heap, max_bytes, now).map_err(TopicError::Storage)?;
         Ok(Self { log, ring })
     }
 
     /// Start with an existing log and empty history. Return the unchanged log
     /// if history is shorter than [`HEADER`] or a snapshot frame exceeds isize::MAX.
-    pub fn from_log(log: Log<'a>, history: &'a mut [u8]) -> Result<Self, Log<'a>> {
-        // Each payload is part of the live arena. Only scan if the aggregate
-        // could exceed the slice limit once we add a header.
+    pub fn from_log(log: Log<'a, A>, history: &'a mut [u8]) -> Result<Self, Log<'a, A>> {
+        // Only scan if the aggregate could exceed the slice limit with a header.
         if !frame_fits(log.live_bytes() as u64)
             && log
                 .iter()

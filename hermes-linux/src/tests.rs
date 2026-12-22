@@ -25,10 +25,9 @@ fn invalid_publishers_leave_acknowledged_data_intact() {
     let subscribers = TcpListener::bind("127.0.0.1:0").unwrap();
     let publish = publishers.local_addr().unwrap();
     let address = subscribers.local_addr().unwrap();
-    let mut slots = [Slot::default()];
-    let mut arena = [0; 2];
+    let mut slots = [Slot::EMPTY];
     let mut ring = [0; HEADER + 2];
-    let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut ring, now()).unwrap();
     std::thread::scope(|scope| {
         let (stop, running) = mpsc::channel::<()>();
         let server = scope.spawn(move || {
@@ -97,10 +96,9 @@ fn impossible_buffer_size_returns_an_error() {
 
 #[test]
 fn shared_snapshot_exact_fit_includes_a_full_ring_before_ready() {
-    let mut slots = vec![Slot::default(); SCAN_STEPS];
-    let mut arena = vec![0; SCAN_STEPS * 4];
+    let mut slots = (0..SCAN_STEPS).map(|_| Slot::EMPTY).collect::<Vec<_>>();
     let mut ring = [0; HEADER + 4];
-    let mut log = Log::new(&mut slots, &mut arena, 0).unwrap();
+    let mut log = Log::new(&mut slots, std::alloc::System, SCAN_STEPS * 4, 0).unwrap();
     for i in 0..SCAN_STEPS as u32 {
         log.put(&i.to_be_bytes(), b"", 9).unwrap();
     }
@@ -166,10 +164,9 @@ fn shared_snapshot_exact_fit_includes_a_full_ring_before_ready() {
 
 #[test]
 fn oversized_preloaded_entry_retries_without_skipping() {
-    let mut slots = [Slot::default()];
-    let mut arena = vec![0; SNAPSHOT_CHUNK + 1];
+    let mut slots = [Slot::EMPTY];
     let mut ring = [0; HEADER];
-    let mut log = Log::new(&mut slots, &mut arena, 0).unwrap();
+    let mut log = Log::new(&mut slots, std::alloc::System, SNAPSHOT_CHUNK + 1, 0).unwrap();
     let value = vec![42; SNAPSHOT_CHUNK];
     log.put(b"a", &value, 9).unwrap();
     let topic = Topic::from_log(log, &mut ring).unwrap();
@@ -195,10 +192,9 @@ fn failed_snapshot_reservation_only_rejects_the_new_join() {
         let mut writer = connect(publishers.local_addr().unwrap());
         let addr = subscribers.local_addr().unwrap();
         let mut live = connect(addr);
-        let mut slots = [Slot::default(); 3];
-        let mut arena = [0; 6];
+        let mut slots = [Slot::EMPTY; 3];
         let mut ring = [0; HEADER + 2];
-        let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
+        let mut topic = Topic::new(&mut slots, std::alloc::System, 6, &mut ring, now()).unwrap();
         std::thread::scope(|scope| {
             let (stop, rx) = mpsc::channel::<()>();
             let server = scope.spawn(move || {
@@ -326,10 +322,9 @@ fn command_prefix_is_independent_of_read_boundaries_and_transient_errors() {
         ]
         .concat();
         for split in 1..=input.len() {
-            let mut slots = [Slot::default()];
-            let mut arena = [0; 2];
+            let mut slots = [Slot::EMPTY];
             let mut history = [0; LIMIT * 3];
-            let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
+            let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, 0).unwrap();
             let mut stream = topic.subscribe();
             topic.read(&mut stream, &mut [0; HEADER]).unwrap();
             let socket = Transport {
@@ -380,10 +375,9 @@ fn failed_ack_write_never_repeats_or_rolls_back_a_command() {
         Some(io::ErrorKind::BrokenPipe),
         Some(io::ErrorKind::ConnectionReset),
     ] {
-        let mut slots = [Slot::default()];
-        let mut arena = [0; 2];
+        let mut slots = [Slot::EMPTY];
         let mut history = [0; HEADER + 2];
-        let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
+        let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, 0).unwrap();
         let mut stream = topic.subscribe();
         topic.read(&mut stream, &mut [0; HEADER]).unwrap();
         let socket = Transport {

@@ -2,7 +2,10 @@ use hermes_core::{
     Error, Frame, HEADER, Log, Slot, StreamValidator, Subscription, Topic, TopicError::*,
 };
 
-fn capture<'a>(topic: &Topic<'_>, out: &'a mut [u8]) -> (Vec<Frame<'a>>, Subscription) {
+fn capture<'a>(
+    topic: &Topic<'_, std::alloc::System>,
+    out: &'a mut [u8],
+) -> (Vec<Frame<'a>>, Subscription) {
     let mut join = topic.subscribe();
     let mut used = 0;
     while !join.is_ready() {
@@ -19,7 +22,7 @@ fn capture<'a>(topic: &Topic<'_>, out: &'a mut [u8]) -> (Vec<Frame<'a>>, Subscri
 }
 
 // Force a short write at every byte, including headers that straddle the ring edge.
-fn drain(topic: &Topic<'_>, reader: &mut Subscription, out: &mut Vec<u8>) {
+fn drain(topic: &Topic<'_, std::alloc::System>, reader: &mut Subscription, out: &mut Vec<u8>) {
     while let [byte, ..] = topic.pending(reader).unwrap() {
         out.push(*byte);
         topic.written(reader, 1).unwrap();
@@ -30,10 +33,16 @@ fn drain(topic: &Topic<'_>, reader: &mut Subscription, out: &mut Vec<u8>) {
 fn history_must_fit_at_least_one_header() {
     let mut history = [0; HEADER];
     assert!(matches!(
-        Topic::new(&mut [], &mut [], &mut history[..HEADER - 1], 0),
+        Topic::new(
+            &mut [],
+            std::alloc::System,
+            0,
+            &mut history[..HEADER - 1],
+            0
+        ),
         Err(FrameTooLarge)
     ));
-    let topic = Topic::new(&mut [], &mut [], &mut history, 0).unwrap();
+    let topic = Topic::new(&mut [], std::alloc::System, 0, &mut history, 0).unwrap();
     let mut out = [0; HEADER];
     let (frames, cursor) = capture(&topic, &mut out);
     assert_eq!(frames, [Frame::Ready { head: 0 }]);
@@ -42,9 +51,8 @@ fn history_must_fit_at_least_one_header() {
 
 #[test]
 fn undersized_history_leaves_preloaded_log_available_for_retry() {
-    let mut slots = [Slot::default()];
-    let mut arena = [0; 2];
-    let mut log = Log::new(&mut slots, &mut arena, 0).unwrap();
+    let mut slots = [Slot::EMPTY];
+    let mut log = Log::new(&mut slots, std::alloc::System, 2, 0).unwrap();
     log.put(b"k", b"v", 9).unwrap();
     let mut short = [0; HEADER - 1];
     let Err(log) = Topic::from_log(log, &mut short) else {
@@ -65,10 +73,9 @@ fn undersized_history_leaves_preloaded_log_available_for_retry() {
 
 #[test]
 fn lag_checks_and_rejected_zero_copy_reads_preserve_progress() {
-    let mut slots = [Slot::default()];
-    let mut arena = [0; 2];
+    let mut slots = [Slot::EMPTY];
     let mut ring = [0; HEADER + 2];
-    let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut ring, 0).unwrap();
     let stalled = topic.subscribe();
     let mut join = topic.subscribe();
     topic.put(b"k", b"v", 9).unwrap();
@@ -96,10 +103,9 @@ fn lag_checks_and_rejected_zero_copy_reads_preserve_progress() {
 
 #[test]
 fn stalled_mid_frame_recovers_from_a_replacement_snapshot() {
-    let mut slots = [Slot::default(); 2];
-    let mut bytes = [0; 12];
+    let mut slots = [Slot::EMPTY; 2];
     let mut ring = [0; 2 * (HEADER + 2)];
-    let mut topic = Topic::new(&mut slots, &mut bytes, &mut ring, 0).unwrap();
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 12, &mut ring, 0).unwrap();
     let mut buf = [0; HEADER * 2 + 12];
     let (initial, mut fast) = capture(&topic, &mut buf);
     let mut validator = StreamValidator::default();
@@ -145,10 +151,9 @@ fn stalled_mid_frame_recovers_from_a_replacement_snapshot() {
 
 #[test]
 fn rejected_mutations_and_short_writes_preserve_both_sides() {
-    let mut slots = [Slot::default()];
-    let mut bytes = [0; 8];
+    let mut slots = [Slot::EMPTY];
     let mut ring = [0; HEADER + 2];
-    let mut topic = Topic::new(&mut slots, &mut bytes, &mut ring, 0).unwrap();
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 8, &mut ring, 0).unwrap();
     let mut reader = capture(&topic, &mut [0; HEADER * 2 + 8]).1;
     topic.put(b"a", b"x", 1).unwrap();
     topic.delete(b"b").unwrap();
@@ -182,10 +187,9 @@ fn exact_fit_put_and_delete_at_every_ring_position() {
         let key = &[1; 8][..key_len];
         let value = &[2; 8][key_len..];
         for round in 0..CAPACITY {
-            let mut slots = [Slot::default()];
-            let mut arena = [0; 8];
+            let mut slots = [Slot::EMPTY];
             let mut ring = [0; CAPACITY];
-            let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, 1).unwrap();
+            let mut topic = Topic::new(&mut slots, std::alloc::System, 8, &mut ring, 1).unwrap();
             for _ in 0..round {
                 topic.put(b"", &[0; 7], 1).unwrap();
             }
@@ -217,10 +221,9 @@ fn exact_fit_put_and_delete_at_every_ring_position() {
 
 #[test]
 fn rejected_overwrites_leave_the_previous_frame_and_snapshot_intact() {
-    let mut slots = [Slot::default()];
-    let mut arena = [0; 2];
+    let mut slots = [Slot::EMPTY];
     let mut ring = [0; HEADER + 3];
-    let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, 10).unwrap();
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut ring, 10).unwrap();
     let mut reader = capture(&topic, &mut [0; HEADER * 2 + 8]).1;
     topic.put(b"a", b"1", 20).unwrap();
     let original = topic.pending(&reader).unwrap().to_vec();
@@ -237,7 +240,7 @@ fn rejected_overwrites_leave_the_previous_frame_and_snapshot_intact() {
         [frame, Frame::Ready { head: 1 }]
     );
 
-    topic.put(b"a", b"xx", 10).unwrap(); // Fits the ring. Expired puts need no arena.
+    topic.put(b"a", b"xx", 10).unwrap(); // Fits the ring. Expired puts need no payload allocation.
     assert_eq!(
         capture(&topic, &mut [0; HEADER * 2 + 8]).0,
         [Frame::Ready { head: 2 }]
@@ -252,10 +255,9 @@ fn rejected_overwrites_leave_the_previous_frame_and_snapshot_intact() {
 
 #[test]
 fn retry_after_empty_replay_buffer_keeps_the_same_handoff() {
-    let mut slots = [Slot::default()];
-    let mut arena = [0; 2];
+    let mut slots = [Slot::EMPTY];
     let mut ring = [0; 2 * (HEADER + 2)];
-    let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut ring, 0).unwrap();
     let mut join = topic.subscribe();
     topic.put(b"k", b"v", 9).unwrap();
     assert_eq!(topic.read(&mut join, &mut []), Err(FrameTooLarge));
@@ -279,10 +281,9 @@ fn retry_after_empty_replay_buffer_keeps_the_same_handoff() {
 
 #[test]
 fn header_only_ring_preserves_preloaded_keys_on_oversized_delete() {
-    let mut slots = [Slot::default()];
-    let mut arena = [0; 1];
+    let mut slots = [Slot::EMPTY];
     let mut ring = [0; HEADER];
-    let mut log = Log::new(&mut slots, &mut arena, 0).unwrap();
+    let mut log = Log::new(&mut slots, std::alloc::System, 1, 0).unwrap();
     log.put(b"a", b"", 3).unwrap();
     let mut topic = Topic::from_log(log, &mut ring).unwrap();
     let reader = capture(&topic, &mut [0; HEADER * 2 + 8]).1;
@@ -300,10 +301,9 @@ fn header_only_ring_preserves_preloaded_keys_on_oversized_delete() {
 
 #[test]
 fn one_stream_across_overwrite_ready_idle_and_lag() {
-    let mut slots = [Slot::default()];
-    let mut arena = [0; 2];
+    let mut slots = [Slot::EMPTY];
     let mut history = [0; HEADER + 2];
-    let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, 0).unwrap();
     topic.put(b"k", b"1", 10).unwrap();
     let mut stream = topic.subscribe();
     topic.put(b"k", b"2", 10).unwrap();

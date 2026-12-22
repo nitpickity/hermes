@@ -1,7 +1,7 @@
 # Hermes client
 
-`hermes-client` is a Sans-I/O Rust library. It uses `no_std`, borrows its
-storage and depends only on [hermes-core](../hermes-core/README.md).
+`hermes-client` is a Sans-I/O Rust library. It uses `no_std`, borrows metadata slots,
+uses the supplied allocator for payloads and depends only on [hermes-core](../hermes-core/README.md).
 The host supplies transport, framing via `Frame::decode` and Unix time.
 See the [client contract](SPEC.md) and [blocking TCP adapter](examples/support/mod.rs).
 
@@ -54,8 +54,9 @@ cargo run -p hermes-linux --example demo
   `pending()` counts the outcomes still unknown. For large batches, read
   replies concurrently so neither socket direction blocks the other.
   A malformed reply freezes the pending count. Discard the connection.
-- **Subscriber.** Give `Subscriber::new` slot and payload buffers sized for two
-  views. Each half must fit one complete view, including [expiry overlap](../hermes-core/TOPIC.md#expiry-and-subscriber-capacity).
+- **Subscriber.** `Subscriber::new(slots, heap, max_bytes, now)` divides
+  slots and the live byte limit between the visible and staging views.
+  The shared allocator must accommodate both, including [expiry overlap](../hermes-core/TOPIC.md#expiry-and-subscriber-capacity).
   Call `advance(now)` before applying a group of frames and while idle.
   Supply nondecreasing Unix seconds. `apply(frame)` uses that time.
   `head()` is absent until the first Ready.
@@ -115,7 +116,7 @@ the outcome unknown. Idle publisher connections time out after 60 seconds.
    whose head must be at least the last live sequence before Resync.
 6. On EOF or a decoding or transport failure, call `disconnect()` if you
    keep the subscriber. Its last view remains readable and may be stale.
-   Reconnect with a new subscriber. You can reuse the same buffers.
+   Reconnect with a new subscriber. You can reuse the same slots and allocator.
 
 The writer builds one [shared snapshot](../hermes-core/TOPIC.md#sharing-a-snapshot).
 Each socket drains it independently. The cache can be reused for 30 seconds

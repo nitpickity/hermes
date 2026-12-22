@@ -1,7 +1,8 @@
 # Hermes client contract
 
 The host supplies ordered bytes, complete decoded frames, storage and time.
-The client performs no I/O, reads no clock and uses no heap, unsafe code or
+The client uses the caller’s allocator through the log. It performs no I/O,
+reads no clock and uses no unsafe code or
 stack space proportional to input size. See the [wire format](README.md#wire-format)
 and [storage contract](../SPEC.md).
 
@@ -25,7 +26,7 @@ The implementation derives them from the session, validator and visible head.
 
 ### Time
 
-`new(slots, arena, now)` starts in Loading at the supplied Unix second.
+`new(slots, heap, max_bytes, now)` starts in Loading at the supplied Unix second.
 Only `advance(now)` changes time. It works in every state, including while
 idle or disconnected. Equal time succeeds. Earlier time returns
 `TimeReversed` without changing either map, the head or the session.
@@ -62,15 +63,16 @@ The visible map, head and time are unchanged. Further frames return
 On EOF, a decoding error or a permanent transport failure the host calls
 `disconnect()` or drops the subscriber. Disconnect is idempotent and has
 the same visibility guarantees as a failed frame. The retained view may
-be stale. Reconnect with a new subscriber, which may reuse both buffers.
+be stale. Reconnect with a new subscriber, which may reuse the slots and allocator.
 
 ### Capacity and correctness
 
-Each buffer splits at half its length, rounded down. The first halves
-stage the initial load. The halves exchange roles at every Ready. Budget
-each half for the largest intermediate map, including [expiry overlap](../hermes-core/TOPIC.md#expiry-and-subscriber-capacity).
-Each map obeys the storage contract independently. A failed replacement
-cannot consume capacity in the visible map.
+Slot count and live byte limit split in half, rounded down for the
+initial staging view. The halves exchange roles at each Ready. Budget
+each for the largest intermediate map, including [expiry overlap](../hermes-core/TOPIC.md#expiry-and-subscriber-capacity).
+The views share one allocator. Allow enough space for both maps and
+replacement allocations. A failed update preserves the visible map.
+Ready releases the superseded blocks, and disconnection releases staging.
 
 For a conforming source, complete ordered delivery, sufficient capacity
 and aligned logical time, the visible map at Ready and after each accepted

@@ -4,10 +4,9 @@ use hermes_client::{Ack, Batch, Subscriber as Client};
 use hermes_core::Frame;
 
 fn main() -> Result<(), Error> {
-    let mut slots = [Slot::default(); 2];
-    let mut arena = [0; 64];
+    let mut slots = [Slot::EMPTY; 2];
     let mut history = [0; 128];
-    let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0)?;
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 64, &mut history, 0)?;
 
     let mut input = [0; 128];
     let mut replies = [0; 128 / HEADER];
@@ -22,9 +21,8 @@ fn main() -> Result<(), Error> {
         snapshot.step(&topic, &mut bytes, 16)?;
     }
     let initial = reader.pending(&topic, Some(snapshot.image(&bytes)?))?;
-    let mut client_slots = [Slot::default(); 4];
-    let mut client_bytes = [0; 128];
-    let mut client = Client::new(&mut client_slots, &mut client_bytes, 0).unwrap();
+    let mut client_slots = [Slot::EMPTY; 4];
+    let mut client = Client::new(&mut client_slots, std::alloc::System, 128, 0).unwrap();
     let (ready, rest) = Frame::decode(initial).unwrap().unwrap();
     assert!(rest.is_empty());
     client.apply(ready).unwrap();

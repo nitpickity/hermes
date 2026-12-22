@@ -8,9 +8,8 @@ existing log with `Topic::from_log`. The host owns the buffers, sockets and cloc
 in the order of their most recent write. Overwriting a key moves it to the
 end and drops its previous value.
 
-The core uses `no_std`, with no heap allocation, unsafe code or dependencies.
-You supply the storage and the time. The same calls with the same inputs
-produce the same state.
+The library uses only `core` and requires Rust 1.100 or later. Each log
+uses a caller-provided allocator, metadata slots and a live byte limit.
 
 ## Example
 
@@ -21,12 +20,11 @@ The second write to B shortens its lifetime from 80 seconds to 10.
 use hermes_core::{Error, Log, Slot};
 
 fn main() -> Result<(), Error> {
-    let mut slots = [Slot::default(); 3];
-    let mut arena = [0; 8];
+    let mut slots = [Slot::EMPTY; 3];
     let now = 10;
     let long_deadline = now + 80;
     let short_deadline = now + 10;
-    let mut log = Log::new(&mut slots, &mut arena, now)?;
+    let mut log = Log::new(&mut slots, std::alloc::System, 8, now)?;
 
     log.put(b"A", b"1", long_deadline)?;
     log.put(b"B", b"2", long_deadline)?;
@@ -43,10 +41,34 @@ fn main() -> Result<(), Error> {
 }
 ```
 
+## Caller-provided allocator
+
+`Log::new(slots, heap, max_bytes, now)` borrows a mutable slice of
+`Slot<A>` and takes a copyable `core::alloc::Allocator` handle `A`. A shared
+reference works even when the allocator itself cannot be copied.
+The example uses `System` for simplicity. Its eight-byte limit counts
+live keys and values. For a physical memory bound, supply a fixed pool
+or a dedicated arena such as the [Linux broker's](../hermes-linux/src/arena.rs).
+Budget slots and external allocator metadata separately.
+
+One block holds a key and value together. An empty pair needs no block.
+Replacements reuse a fitting block. Below half capacity, the log tries
+to return the oversized block for use by other keys. If that allocation
+fails, the old block still fits. Growth must succeed before the old
+block can be released. Deletion, expiry and dropping the log release
+owned blocks. The [block owner](src/log/allocated.rs) confines unsafe
+code to accessing, transferring and releasing the allocator's memory.
+
+The logical limit is an upper bound. Size classes, fragmentation and
+temporary space during growth can cause `BytesFull` before reaching it.
+A rejected write leaves the old entry in place. To reuse storage
+explicitly, `log.into_storage()` returns
+`(slots, heap, max_bytes)` after releasing the blocks. See the [two-block
+test](tests/allocator.rs).
+
 ## How the log works
 
-The log borrows two buffers. Each live key uses one `Slot` for metadata
-and exactly `key.len() + value.len()` bytes in the arena.
+Each live key uses one `Slot`. Order is independent of block placement.
 
 The example looks like this just before and after the second write to B.
 The number after `@` is the publication sequence.
@@ -55,7 +77,7 @@ The number after `@` is the publication sequence.
                      Before                After
 Slot indices         0:A   1:B   2:C       0:A   1:B   2:C
 Publication order    A@1 ↔ B@2 ↔ C@3       A@1 ↔ C@3 ↔ B@4
-Arena                [A1][B2][C3][  ]      [A1][..][C3][B4]
+Payloads by slot     [A1][B2][C3]          [A1][B4][C3]
 ```
 
 - **Lookup.** A hash of the key selects a bucket. The log follows
@@ -63,9 +85,6 @@ Arena                [A1][B2][C3][  ]      [A1][..][C3][B4]
 - **Ordering.** Each slot holds its own `order.prev` and `order.next` indices.
   This intrusive list lets the log move B to the end by changing links.
   Free slots reuse `order.next` to form a free list.
-- **Packing.** The old B leaves a gap. If a write fits in total but lacks
-  space at the end, the log walks the list and slides live payloads left.
-  Publication order matches byte order, so each move preserves unread data.
 - **Capacity.** A replacement gets credit for its old bytes. If the result
   exceeds either limit, the write fails and the log stays unchanged.
 

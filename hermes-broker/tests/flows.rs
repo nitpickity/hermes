@@ -18,10 +18,9 @@ fn staging_across_every_wrap_consumes_only_complete_frames() {
     const PUT: usize = HEADER + 2;
     const BOTH: usize = PUT + HEADER + 1;
     for rotation in 0..BOTH {
-        let mut slots = [Slot::default()];
-        let mut arena = [0; 2];
+        let mut slots = [Slot::EMPTY];
         let mut history = [0; BOTH];
-        let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
+        let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, 0).unwrap();
         // The two frame lengths are consecutive, so steps of PUT visit
         // every byte offset modulo BOTH.
         for _ in 0..rotation {
@@ -73,10 +72,9 @@ fn malformed_suffix_and_rejection_keep_the_accepted_prefix_at_every_split() {
     ]
     .concat();
     for split in 1..=input.len() {
-        let mut slots = [Slot::default()];
-        let mut arena = [0; 2];
+        let mut slots = [Slot::EMPTY];
         let mut history = [0; 128];
-        let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
+        let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, 0).unwrap();
         let mut cursor = topic.subscribe();
         topic.read(&mut cursor, &mut [0; HEADER]).unwrap();
         let mut publisher =
@@ -122,10 +120,9 @@ fn invalid_limits_and_progress_have_no_effect() {
         Subscriber::new(vec![0; HEADER - 1]),
         Err(Error::InvalidCapacity)
     ));
-    let mut slots = [Slot::default()];
-    let mut arena = [0; 2];
+    let mut slots = [Slot::EMPTY];
     let mut history = [0; 128];
-    let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, 0).unwrap();
     let mut p = Publisher::new(vec![0; HEADER * 2], vec![0; 2], HEADER).unwrap();
     for dst in p.input().chunks_mut(HEADER) {
         Frame::Delete { seq: 0, key: b"" }.encode_into(dst).unwrap();
@@ -144,10 +141,9 @@ fn invalid_limits_and_progress_have_no_effect() {
 
 #[test]
 fn live_and_worker_recovery_finish_only_the_started_frame_at_every_offset() {
-    let mut slots = [Slot::default(); 2];
-    let mut arena = [0; 4];
+    let mut slots = [Slot::EMPTY; 2];
     let mut history = [0; 128];
-    let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 4, &mut history, 0).unwrap();
     let mut start = Snapshot::new(&topic);
     let mut bytes = [0; HEADER];
     start.step(&topic, &mut bytes, 1).unwrap();
@@ -205,10 +201,9 @@ fn live_and_worker_recovery_finish_only_the_started_frame_at_every_offset() {
 
 #[test]
 fn shared_join_short_writes_lag_and_fresh_recovery() {
-    let mut slots = [Slot::default()];
-    let mut arena = [0; 2];
+    let mut slots = [Slot::EMPTY];
     let mut history = [0; HEADER + 2];
-    let mut topic = Topic::new(&mut slots, &mut arena, &mut history, 0).unwrap();
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, 0).unwrap();
     topic.put(b"a", b"v", u64::MAX).unwrap();
     let mut snapshot = Snapshot::new(&topic);
     let mut bytes = [0; 128];

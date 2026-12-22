@@ -2,6 +2,9 @@
 #![forbid(unsafe_code)]
 //! Bounded publisher batches and subscriber state. The host owns transport and time.
 
+#[cfg(test)]
+extern crate std;
+use core::alloc::Allocator;
 use hermes_core::{Entry, Error as StorageError, Frame, Log, Slot, StreamValidator, WireError};
 
 /// Encode commands into a caller-owned buffer. A failed append leaves prior commands intact.
@@ -97,27 +100,33 @@ pub enum Error {
 }
 
 /// One subscription. Recreate it from empty storage on reconnect or after an apply error.
-pub struct Subscriber<'a> {
-    visible: Log<'a>,
-    session: Option<Session<'a>>,
+pub struct Subscriber<'a, A: Allocator + Copy> {
+    visible: Log<'a, A>,
+    session: Option<Session<'a, A>>,
     head: Option<u64>,
 }
 
-struct Session<'a> {
+struct Session<'a, A: Allocator + Copy> {
     validator: StreamValidator,
-    staging: Log<'a>,
+    staging: Log<'a, A>,
 }
 
-impl<'a> Subscriber<'a> {
-    /// Each half of the slot and byte buffers must accommodate a complete view.
-    pub fn new(slots: &'a mut [Slot], arena: &'a mut [u8], now: u64) -> Result<Self, StorageError> {
+impl<'a, A: Allocator + Copy> Subscriber<'a, A> {
+    /// Half the slots and half the logical byte budget are reserved per view.
+    /// Both views draw from the same allocator during resync.
+    pub fn new(
+        slots: &'a mut [Slot<A>],
+        heap: A,
+        max_bytes: usize,
+        now: u64,
+    ) -> Result<Self, StorageError> {
         let (next_slots, visible_slots) = slots.split_at_mut(slots.len() / 2);
-        let (next_bytes, visible_bytes) = arena.split_at_mut(arena.len() / 2);
+        let next_bytes = max_bytes / 2;
         Ok(Self {
-            visible: Log::new(visible_slots, visible_bytes, now)?,
+            visible: Log::new(visible_slots, heap, max_bytes - next_bytes, now)?,
             session: Some(Session {
                 validator: StreamValidator::default(),
-                staging: Log::new(next_slots, next_bytes, now)?,
+                staging: Log::new(next_slots, heap, next_bytes, now)?,
             }),
             head: None,
         })
@@ -179,12 +188,19 @@ impl<'a> Subscriber<'a> {
             &mut session.staging
         };
         match frame {
-            Frame::Resync => {
-                let (slots, arena) = session.staging.into_storage();
+            // Ready left staging empty. Catch its clock up before loading.
+            Frame::Resync => session
+                .staging
+                .advance(self.visible.now())
+                .map_err(Error::Storage)?,
+            Frame::Ready { .. } => {
+                core::mem::swap(&mut self.visible, &mut session.staging);
+                // Both views share one allocator. Release superseded blocks now.
+                // Construction only checks slot count, already validated for this slice.
+                let (slots, heap, limit) = session.staging.into_storage();
                 session.staging =
-                    Log::new(slots, arena, self.visible.now()).map_err(Error::Storage)?;
+                    Log::new(slots, heap, limit, self.visible.now()).map_err(Error::Storage)?;
             }
-            Frame::Ready { .. } => core::mem::swap(&mut self.visible, &mut session.staging),
             Frame::Put(e) => {
                 target
                     .put(e.key, e.value, e.expires_at)

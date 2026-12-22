@@ -63,7 +63,6 @@ impl Limits {
     fn validate(&self) -> io::Result<usize> {
         if self.slots == 0
             || self.slots > u32::MAX as usize
-            || self.arena > u32::MAX as usize
             || self.frame < HEADER
             || self.frame - HEADER > self.arena
             || self.frame > self.ring
@@ -90,7 +89,7 @@ impl Limits {
             (self.subscribers + 1, self.frame),
             (self.subscribers, HEADER),
             (pool.batches, 128),
-            (self.slots, size_of::<Slot>()),
+            (self.slots, size_of::<Slot<&crate::Arena>>()),
             (2, self.arena),
             (2, self.ring),
             (self.slots, HEADER),
@@ -134,10 +133,11 @@ pub fn run() -> io::Result<()> {
         }
     }
     limits.validate()?;
-    let mut slots = buffer::<Slot>(limits.slots)?;
-    let mut arena = buffer(limits.arena)?;
+    let arena = crate::Arena::new(limits.arena)?;
+    arena.check_frame(limits.frame - HEADER)?;
+    let mut slots = buffer::<Slot<_>>(limits.slots)?;
     let mut ring = buffer(limits.ring)?;
-    let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, now())
+    let mut topic = Topic::new(&mut slots, &arena, limits.arena, &mut ring, now())
         .map_err(|_| invalid("invalid topic storage"))?;
     let incoming = TcpListener::bind(publish)?;
     let outgoing = TcpListener::bind(subscribe)?;
@@ -185,7 +185,7 @@ fn admit(listener: &TcpListener, retry: &mut Option<Instant>, mut add: impl FnMu
 pub(super) fn serve_ready(
     incoming: TcpListener,
     outgoing: TcpListener,
-    topic: &mut Topic<'_>,
+    topic: &mut Topic<'_, impl core::alloc::Allocator + Copy>,
     limits: &Limits,
     running: impl Fn() -> bool,
 ) -> io::Result<()> {
@@ -195,7 +195,7 @@ pub(super) fn serve_ready(
 fn serve_with_poll(
     incoming: TcpListener,
     outgoing: TcpListener,
-    topic: &mut Topic<'_>,
+    topic: &mut Topic<'_, impl core::alloc::Allocator + Copy>,
     limits: &Limits,
     running: impl Fn() -> bool,
     mut poll: impl FnMut(&mut [Interest], i32) -> io::Result<()>,
@@ -238,10 +238,10 @@ fn serve_with_poll(
             {
                 Ok(pending) => pending,
                 Err(hermes_broker::Error::Topic(TopicError::Lagged)) if !c.state.joining() => {
-                    if c.restart().is_err() {
-                        return false;
+                    match c.restart() {
+                        Ok(()) => true,
+                        Err(_) => return false,
                     }
-                    true
                 }
                 Err(_) => return false,
             };
@@ -526,10 +526,16 @@ mod tests {
             subscribers: 2,
             ..Limits::default()
         };
-        let mut slots = [Slot::default()];
-        let mut arena = vec![0; limits.arena];
+        let mut slots = [Slot::EMPTY];
         let mut ring = vec![0; limits.ring];
-        let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
+        let mut topic = Topic::new(
+            &mut slots,
+            std::alloc::System,
+            limits.arena,
+            &mut ring,
+            now(),
+        )
+        .unwrap();
         std::thread::scope(|scope| {
             let (stop, rx) = mpsc::channel::<()>();
             let server = scope.spawn(move || {
@@ -578,10 +584,9 @@ mod tests {
         let incoming = TcpListener::bind("127.0.0.1:0").unwrap();
         let outgoing = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut writer = TcpStream::connect(incoming.local_addr().unwrap()).unwrap();
-        let mut slots = [Slot::default()];
-        let mut arena = [0; 2];
+        let mut slots = [Slot::EMPTY];
         let mut ring = [0; HEADER + 2];
-        let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
+        let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut ring, now()).unwrap();
         topic.put(b"k", b"v", u64::MAX).unwrap();
         let delete = Frame::Delete { seq: 0, key: b"k" };
         writer
@@ -627,10 +632,9 @@ mod tests {
             let mut socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let mut writer =
                 Publisher::new(listener.accept().unwrap().0, 2 * (HEADER + 1), HEADER + 1).unwrap();
-            let mut slots = [Slot::default()];
-            let mut arena = [0];
+            let mut slots = [Slot::EMPTY];
             let mut ring = [0; HEADER + 1];
-            let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, 0).unwrap();
+            let mut topic = Topic::new(&mut slots, std::alloc::System, 1, &mut ring, 0).unwrap();
             for (buf, key) in writer
                 .state
                 .input()
@@ -681,10 +685,9 @@ mod tests {
         let outgoing = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut writer = TcpStream::connect(incoming.local_addr().unwrap()).unwrap();
         let mut reader = TcpStream::connect(outgoing.local_addr().unwrap()).unwrap();
-        let mut slots = [Slot::default()];
-        let mut arena = [0; 2];
+        let mut slots = [Slot::EMPTY];
         let mut ring = [0; HEADER + 2];
-        let mut topic = Topic::new(&mut slots, &mut arena, &mut ring, now()).unwrap();
+        let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut ring, now()).unwrap();
         let put = Frame::Put(Entry {
             seq: 0,
             key: b"",
@@ -754,10 +757,9 @@ mod tests {
         writer
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let mut slots = [Slot::default()];
-        let mut arena = [0; 2];
+        let mut slots = [Slot::EMPTY];
         let mut history = [0; HEADER + 2];
-        let mut topic = Topic::new(&mut slots, &mut arena, &mut history, now()).unwrap();
+        let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, now()).unwrap();
         let entry = Entry {
             seq: 0,
             key: b"k",

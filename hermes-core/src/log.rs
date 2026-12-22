@@ -1,4 +1,8 @@
 use Error::*;
+use core::alloc::Allocator;
+
+mod allocated;
+use allocated::Block;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -18,29 +22,16 @@ pub struct Entry<'a> {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Payload {
-    key_start: u32,
-    value_start: u32,
-    end: u32,
-}
-
-impl Payload {
-    fn size(&self) -> usize {
-        (self.end - self.key_start) as usize
-    }
-}
-
-#[derive(Clone, Copy, Default)]
 struct Links {
     prev: u32,
     next: u32,
 }
 
-#[derive(Clone, Copy, Default)]
-pub struct Slot {
+/// One metadata slot. Initialize arrays with `[Slot::EMPTY; N]`.
+pub struct Slot<A: Allocator> {
     seq: u64,
     expires_at: u64,
-    payload: Payload,
+    payload: Option<Block<A>>,
     // Publication order while live. Free slots reuse order.next for the free list.
     order: Links,
     // Next live slot in the same hash bucket.
@@ -50,6 +41,39 @@ pub struct Slot {
 }
 
 const NONE: u32 = u32::MAX;
+
+impl<A: Allocator> Slot<A> {
+    pub const EMPTY: Self = Self {
+        seq: 0,
+        expires_at: 0,
+        payload: None,
+        order: Links {
+            prev: NONE,
+            next: NONE,
+        },
+        bucket_next: NONE,
+        bucket_head: NONE,
+    };
+
+    fn entry(&self) -> Entry<'_> {
+        let (key, value) = match &self.payload {
+            Some(block) => block.parts(),
+            None => (&[][..], &[][..]),
+        };
+        Entry {
+            key,
+            value,
+            expires_at: self.expires_at,
+            seq: self.seq,
+        }
+    }
+}
+
+impl<A: Allocator> Default for Slot<A> {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
 
 /// A resumable walk over survivors at or below the head captured by Log::scan.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,11 +91,11 @@ pub(crate) enum Step<'a> {
 }
 
 // Each slot is either free (seq == 0) or linked once in both publication
-// order and its hash bucket. Live payloads are disjoint, in bounds and in
-// publication order. Their sizes sum to live_bytes.
-pub struct Log<'a> {
-    slots: &'a mut [Slot],
-    arena: &'a mut [u8],
+// order and its hash bucket. Logical payload sizes sum to live_bytes.
+pub struct Log<'a, A: Allocator + Copy> {
+    slots: &'a mut [Slot<A>],
+    heap: A,
+    max_bytes: usize,
     first_slot: u32,
     last_slot: u32,
     free_slot: u32,
@@ -83,7 +107,7 @@ pub struct Log<'a> {
     next_expiry: u64,
 }
 
-impl core::fmt::Debug for Log<'_> {
+impl<A: Allocator + Copy> core::fmt::Debug for Log<'_, A> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Log")
             .field("head", &self.head())
@@ -92,15 +116,23 @@ impl core::fmt::Debug for Log<'_> {
     }
 }
 
-impl<'a> Log<'a> {
-    /// Each slot holds one key. The payload arena uses 32-bit offsets.
-    pub fn new(slots: &'a mut [Slot], arena: &'a mut [u8], now: u64) -> Result<Self, Error> {
-        if arena.len() > u32::MAX as usize || slots.len() > u32::MAX as usize {
+impl<'a, A: Allocator + Copy> Log<'a, A> {
+    /// Each slot holds one key. Pass a reference to a bounded allocator.
+    /// The sum of live key and value lengths never exceeds max_bytes.
+    /// Allocator exhaustion can return BytesFull earlier.
+    pub fn new(
+        slots: &'a mut [Slot<A>],
+        heap: A,
+        max_bytes: usize,
+        now: u64,
+    ) -> Result<Self, Error> {
+        if slots.len() > u32::MAX as usize {
             return Err(InvalidStorage);
         }
         let mut free_slot = NONE;
         for (index, slot) in slots.iter_mut().enumerate().rev() {
-            // Reused storage can still contain offsets into a previous arena.
+            // Release any retained ownership, even if an earlier log was forgotten.
+            slot.payload = None;
             slot.seq = 0;
             slot.bucket_head = NONE;
             slot.order.next = free_slot;
@@ -111,7 +143,8 @@ impl<'a> Log<'a> {
             last_slot: NONE,
             free_slot,
             slots,
-            arena,
+            heap,
+            max_bytes,
             live_keys: 0,
             live_bytes: 0,
             head_seq: 0,
@@ -120,10 +153,21 @@ impl<'a> Log<'a> {
         })
     }
 
-    /// Consume the log and recover its caller-owned buffers for reuse.
-    /// The bytes are not erased. Pass both buffers to `Log::new` before reuse.
-    pub fn into_storage(self) -> (&'a mut [Slot], &'a mut [u8]) {
-        (self.slots, self.arena)
+    /// Consume the log, release the blocks and return the storage for reuse.
+    pub fn into_storage(mut self) -> (&'a mut [Slot<A>], A, usize) {
+        self.release();
+        (core::mem::take(&mut self.slots), self.heap, self.max_bytes)
+    }
+
+    fn release(&mut self) {
+        let mut i = self.first_slot;
+        self.first_slot = NONE;
+        while i != NONE {
+            let slot = &mut self.slots[i as usize];
+            slot.payload = None;
+            slot.seq = 0;
+            i = slot.order.next;
+        }
     }
 
     /// The caller-supplied time of the last successful advance or construction.
@@ -180,7 +224,7 @@ impl<'a> Log<'a> {
             return Step::Seek;
         }
         scan.emitted_seq = slot.seq;
-        Step::Entry(self.entry(slot))
+        Step::Entry(slot.entry())
     }
 
     /// Surviving entries only. This cannot replay deletes or superseded writes.
@@ -198,22 +242,8 @@ impl<'a> Log<'a> {
         core::iter::from_fn(move || {
             let slot = self.slots.get(index as usize)?;
             index = slot.order.next;
-            Some(self.entry(slot))
+            Some(slot.entry())
         })
-    }
-
-    fn entry(&self, slot: &Slot) -> Entry<'_> {
-        let Payload {
-            key_start,
-            value_start,
-            end,
-        } = slot.payload;
-        Entry {
-            key: &self.arena[key_start as usize..value_start as usize],
-            value: &self.arena[value_start as usize..end as usize],
-            expires_at: slot.expires_at,
-            seq: slot.seq,
-        }
     }
 
     fn bucket_index(&self, key: &[u8]) -> usize {
@@ -227,7 +257,7 @@ impl<'a> Log<'a> {
         let mut index = self.slots.get(self.bucket_index(key))?.bucket_head;
         while index != NONE {
             let slot = &self.slots[index as usize];
-            if self.entry(slot).key == key {
+            if slot.entry().key == key {
                 return Some(index);
             }
             index = slot.bucket_next;
@@ -237,7 +267,7 @@ impl<'a> Log<'a> {
 
     pub fn get(&self, key: &[u8]) -> Option<Entry<'_>> {
         self.find(key)
-            .map(|index| self.entry(&self.slots[index as usize]))
+            .map(|index| self.slots[index as usize].entry())
     }
 
     pub fn put(&mut self, key: &[u8], value: &[u8], expires_at: u64) -> Result<u64, Error> {
@@ -255,30 +285,18 @@ impl<'a> Log<'a> {
         }
 
         let size = key.len().checked_add(value.len()).ok_or(BytesFull)?;
-        let mut key_start = self
-            .slots
-            .get(self.last_slot as usize)
-            .map_or(0, |slot| slot.payload.end as usize);
-        let needs_pack = size > self.arena.len() - key_start;
-        if needs_pack {
-            let old_size = old_slot.map_or(0, |index| self.slots[index as usize].payload.size());
-            if size > self.arena.len() - self.live_bytes + old_size {
-                return Err(BytesFull);
-            }
+        let old = old_slot.and_then(|i| self.slots[i as usize].payload.as_ref());
+        let surviving = self.live_bytes - old.map_or(0, Block::len);
+        if size > self.max_bytes - surviving {
+            return Err(BytesFull);
         }
-
-        // All fallible checks are complete. Replacement frees its own slot.
-        // After packing, key_start equals the surviving live byte count.
-        if let Some(index) = old_slot {
-            self.discard(index);
+        let fresh = Block::prepare(self.heap, old, size)?;
+        // Unlink only after growth succeeds. Shrinking can always reuse the old block.
+        let previous = old_slot.and_then(|i| self.discard(i));
+        let mut payload = if size == 0 { None } else { fresh.or(previous) };
+        if let Some(block) = &mut payload {
+            block.write(key, value);
         }
-        if needs_pack {
-            key_start = self.pack();
-        }
-        let value_start = key_start + key.len();
-        let end = value_start + value.len();
-        self.arena[key_start..value_start].copy_from_slice(key);
-        self.arena[value_start..end].copy_from_slice(value);
         let index = self.free_slot;
         self.free_slot = self.slots[index as usize].order.next;
         let bucket = self.bucket_index(key);
@@ -292,11 +310,7 @@ impl<'a> Log<'a> {
         self.slots[index as usize] = Slot {
             seq,
             expires_at,
-            payload: Payload {
-                key_start: key_start as u32,
-                value_start: value_start as u32,
-                end: end as u32,
-            },
+            payload,
             order: Links {
                 prev: self.last_slot,
                 next: NONE,
@@ -313,19 +327,21 @@ impl<'a> Log<'a> {
         Ok(seq)
     }
 
-    fn discard(&mut self, index: u32) {
-        let slot = self.slots[index as usize];
-        let bucket = self.bucket_index(self.entry(&slot).key);
+    fn discard(&mut self, index: u32) -> Option<Block<A>> {
+        let slot = &self.slots[index as usize];
+        let bucket_next = slot.bucket_next;
+        let size = slot.payload.as_ref().map_or(0, Block::len);
+        let bucket = self.bucket_index(slot.entry().key);
+        let Links { prev, next } = slot.order;
         let mut predecessor = self.slots[bucket].bucket_head;
         if predecessor == index {
-            self.slots[bucket].bucket_head = slot.bucket_next;
+            self.slots[bucket].bucket_head = bucket_next;
         } else {
             while self.slots[predecessor as usize].bucket_next != index {
                 predecessor = self.slots[predecessor as usize].bucket_next;
             }
-            self.slots[predecessor as usize].bucket_next = slot.bucket_next;
+            self.slots[predecessor as usize].bucket_next = bucket_next;
         }
-        let Links { prev, next } = slot.order;
         if prev == NONE {
             self.first_slot = next;
         } else {
@@ -339,29 +355,9 @@ impl<'a> Log<'a> {
         self.slots[index as usize].seq = 0;
         self.slots[index as usize].order.next = self.free_slot;
         self.free_slot = index;
-        self.live_bytes -= slot.payload.size();
+        self.live_bytes -= size;
         self.live_keys -= 1;
-    }
-
-    // Publication order is also byte order, so moving left never clobbers unread data.
-    fn pack(&mut self) -> usize {
-        let mut packed_end = 0;
-        let mut index = self.first_slot;
-        while index != NONE {
-            let slot = &mut self.slots[index as usize];
-            index = slot.order.next;
-            let payload = &mut slot.payload;
-            let gap = payload.key_start - packed_end;
-            self.arena.copy_within(
-                payload.key_start as usize..payload.end as usize,
-                packed_end as usize,
-            );
-            payload.key_start -= gap;
-            payload.value_start -= gap;
-            payload.end -= gap;
-            packed_end = payload.end;
-        }
-        packed_end as usize
+        self.slots[index as usize].payload.take()
     }
 
     pub fn delete(&mut self, key: &[u8]) -> Result<Option<u64>, Error> {
@@ -387,15 +383,22 @@ impl<'a> Log<'a> {
         self.next_expiry = u64::MAX;
         let mut index = self.first_slot;
         while index != NONE {
-            let slot = self.slots[index as usize];
+            let slot = &self.slots[index as usize];
+            let next = slot.order.next;
             if slot.expires_at <= now {
                 self.discard(index);
             } else {
                 self.next_expiry = self.next_expiry.min(slot.expires_at);
             }
-            index = slot.order.next;
+            index = next;
         }
         Ok(())
+    }
+}
+
+impl<A: Allocator + Copy> Drop for Log<'_, A> {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 

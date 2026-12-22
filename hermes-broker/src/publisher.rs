@@ -39,7 +39,11 @@ impl<B: DerefMut<Target = [u8]>> Publisher<B> {
 
     /// Commit only bytes actually received. A malformed command permanently
     /// closes input. Earlier commands stand and their replies remain available.
-    pub fn received(&mut self, topic: &mut Topic<'_>, count: usize) -> Result<(), Error> {
+    pub fn received(
+        &mut self,
+        topic: &mut Topic<'_, impl core::alloc::Allocator + Copy>,
+        count: usize,
+    ) -> Result<(), Error> {
         if self.closed {
             return Err(Error::Closed);
         }

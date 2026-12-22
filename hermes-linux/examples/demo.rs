@@ -14,7 +14,7 @@ use support::{Reader, invalid, publish};
 struct Client<'a> {
     name: &'static str,
     reader: Reader,
-    subscriber: Subscriber<'a>,
+    subscriber: Subscriber<'a, std::alloc::System>,
 }
 
 fn main() -> io::Result<()> {
@@ -25,10 +25,10 @@ fn main() -> io::Result<()> {
     let timeout = Some(Duration::from_secs(3));
     writer.set_read_timeout(timeout)?;
     writer.set_write_timeout(timeout)?;
-    let mut slots = [Slot::default(); 8];
-    let mut bytes = [0; 256];
+    let mut slots = [Slot::EMPTY; 8];
     let mut history = [0; 128];
-    let mut topic = Topic::new(&mut slots, &mut bytes, &mut history, now()).map_err(invalid)?;
+    let mut topic =
+        Topic::new(&mut slots, std::alloc::System, 256, &mut history, now()).map_err(invalid)?;
     std::thread::scope(|scope| {
         let (stop, rx) = std::sync::mpsc::channel::<()>();
         let server = scope.spawn(move || {
@@ -43,13 +43,14 @@ fn main() -> io::Result<()> {
         batch.put(b"a", b"new", expiry).map_err(invalid)?;
         publish(&mut writer, batch)?;
 
-        let mut stores = [([Slot::default(); 16], [0; 512]); 2];
+        let mut stores = [(); 2].map(|_| [Slot::EMPTY; 16]);
         let mut clients = Vec::new();
-        for (name, (slots, bytes)) in ["Alice", "Bob"].into_iter().zip(&mut stores) {
+        for (name, slots) in ["Alice", "Bob"].into_iter().zip(&mut stores) {
             let socket = TcpStream::connect(address)?;
             socket.set_read_timeout(timeout)?;
             let mut reader = Reader::new(socket);
-            let mut subscriber = Subscriber::new(slots, bytes, 0).map_err(invalid)?;
+            let mut subscriber =
+                Subscriber::new(slots, std::alloc::System, 512, 0).map_err(invalid)?;
             while !subscriber.is_live() {
                 reader.read(&mut subscriber)?;
             }
@@ -124,9 +125,8 @@ fn broken_resync_cannot_publish_the_partial_view() {
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let mut reader = Reader::new(socket);
-        let mut slots = [Slot::default(); 2];
-        let mut bytes = [0; 4];
-        let mut client = Subscriber::new(&mut slots, &mut bytes, 0).unwrap();
+        let mut slots = [Slot::EMPTY; 2];
+        let mut client = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
         let put = |seq, key| {
             Frame::Put(Entry {
                 key,

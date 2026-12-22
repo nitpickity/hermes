@@ -152,9 +152,8 @@ fn every_five_step_trace_matches_the_model() {
             head: None,
             now: 0,
         };
-        let mut slots = [Slot::default(); 2];
-        let mut bytes = [0; 4];
-        let mut client = Subscriber::new(&mut slots, &mut bytes, 0).unwrap();
+        let mut slots = [Slot::EMPTY; 2];
+        let mut client = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
         for action in trace {
             let result = match action {
                 Apply(frame) => client.apply(frame),
@@ -185,13 +184,11 @@ fn every_five_step_trace_matches_the_model() {
 
 #[test]
 fn topic_stream_matches_source_through_resync_and_expiry() {
-    let mut slots = [Slot::default(); 3];
-    let mut bytes = [0; 6];
+    let mut slots = [Slot::EMPTY; 3];
     let mut history = [0; 3 * (HEADER + 2)];
-    let mut topic = Topic::new(&mut slots, &mut bytes, &mut history, 0).unwrap();
-    let mut slots = [Slot::default(); 6];
-    let mut bytes = [0; 12];
-    let mut client = Subscriber::new(&mut slots, &mut bytes, 0).unwrap();
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 6, &mut history, 0).unwrap();
+    let mut slots = [Slot::EMPTY; 6];
+    let mut client = Subscriber::new(&mut slots, std::alloc::System, 12, 0).unwrap();
     let mut source = BTreeMap::new();
     let mut head = 0;
     for now in 0..32 {
