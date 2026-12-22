@@ -1,16 +1,19 @@
-# Hermes broker for Linux
+# Hermes broker for Linux and macOS
 
 `hermes-broker` supplies sockets, scheduling, allocation and clocks for the
 [Sans-I/O broker](../hermes-core/BROKER.md). The executable is named `hermes-broker`.
 
 The host uses `std` for sockets, threads and bounded channels. The
-`libc` crate supplies Linux bindings for polling, signal handling and
+`libc` crate supplies platform bindings for polling, signal handling and
 anonymous memory mappings. Hermes manages shared snapshots, outbound
 batches and slow-reader handoff.
 
-Use Rust 1.100 or later and the system jemalloc 5 shared library
-(`libjemalloc.so.2`). Run from the workspace root on Linux. Use a trusted
-network. Traffic is plaintext and unauthenticated. A successful acknowledgement means the
+Use Rust 1.100 or later. Cargo builds and links the bundled jemalloc 5
+from `tikv-jemalloc-sys` for the private arena. It leaves Rust's global
+allocator unchanged. On Linux, install a C toolchain and Make. On macOS,
+install the Xcode Command Line Tools with `xcode-select --install` if needed.
+
+Run from the workspace root on a trusted network. Traffic is plaintext and unauthenticated. A successful acknowledgement means the
 mutation was accepted in RAM. Stopping the process loses all state.
 
 ```sh
@@ -94,7 +97,7 @@ remain independent.
 
 ## Scheduling
 
-One writer owns one topic. The broker uses Linux `poll` for socket readiness.
+One writer owns one topic. The broker uses `poll` for socket readiness.
 
 Each thread visits its connections once per turn, so scanning costs grow with
 connection count, including idle connections. Sockets request write readiness

@@ -1,9 +1,9 @@
-//! Single-topic Linux TCP broker with one writer and outbound workers.
-mod linux;
+//! Single-topic TCP broker with one writer and outbound workers.
+mod unix;
 mod workers;
 use super::*;
-use linux::{Interest, READ, WRITE};
 use std::os::fd::AsRawFd;
+use unix::{Interest, READ, WRITE};
 
 pub(super) struct Limits {
     workers: usize,
@@ -152,7 +152,7 @@ pub fn run() -> io::Result<()> {
     .map_err(|_| invalid("invalid topic storage"))?;
     let incoming = TcpListener::bind(publish)?;
     let outgoing = TcpListener::bind(subscribe)?;
-    let running = linux::shutdown_signals()?;
+    let running = unix::shutdown_signals()?;
     writeln!(
         io::stderr(),
         "publish {} subscribe {}",
@@ -200,7 +200,7 @@ pub(super) fn serve_ready(
     limits: &Limits,
     running: impl Fn() -> bool,
 ) -> io::Result<()> {
-    serve_with_poll(incoming, outgoing, topic, limits, running, linux::wait)
+    serve_with_poll(incoming, outgoing, topic, limits, running, unix::wait)
 }
 
 fn serve_with_poll(
@@ -724,13 +724,13 @@ mod tests {
                 if !sent {
                     // Drain the partial command with Ready withheld, then
                     // release Ready and the last byte in the same turn.
-                    linux::wait(&mut set[3..], 0)?;
+                    unix::wait(&mut set[3..], 0)?;
                     if set[3].revents != 0 {
                         return Ok(());
                     }
                     writer.write_all(&command[HEADER - 1..])?;
                     sent = true;
-                    linux::wait(&mut set[3..], 1000)?;
+                    unix::wait(&mut set[3..], 1000)?;
                     assert_eq!(set[3].revents, READ);
                     set[2].revents = WRITE;
                     return Ok(());
@@ -739,7 +739,7 @@ mod tests {
                     stop.set(true);
                     return Ok(());
                 }
-                linux::wait(set, timeout)
+                unix::wait(set, timeout)
             },
         )
         .unwrap();
@@ -803,7 +803,7 @@ mod tests {
                         return Err(io::ErrorKind::InvalidInput.into());
                     }
                 }
-                linux::wait(set, timeout)
+                unix::wait(set, timeout)
             },
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);

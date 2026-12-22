@@ -53,7 +53,7 @@ fn main() -> Result<(), Error> {
 reference works even when the allocator itself cannot be copied.
 The example uses `System` for simplicity. Its eight-byte limit counts
 live keys and values. For a physical memory bound, supply a fixed pool
-or a dedicated arena such as the [Linux broker's](../hermes-broker/src/arena.rs).
+or a dedicated arena such as the [broker's](../hermes-broker/src/arena.rs).
 Budget slots and external allocator metadata separately.
 
 One block holds a key and value together. An empty pair needs no block.

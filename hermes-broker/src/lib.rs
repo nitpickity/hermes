@@ -1,5 +1,5 @@
 #![deny(unsafe_code)]
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod arena;
 mod broker;

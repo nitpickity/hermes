@@ -3,7 +3,7 @@
 `hermes_core::broker` implements the wire protocol on top of a single-writer
 [topic](TOPIC.md). The topic uses the host’s allocator.
 The broker module uses `no_std` and has no unsafe code, sockets or clock reads.
-The [Linux CLI](../hermes-broker) supplies a bounded jemalloc arena.
+The [broker CLI](../hermes-broker) supplies a bounded jemalloc arena.
 
 Run the [in-memory example](examples/memory.rs) with a real client, fragmented
 input, short writes and explicit expiry.
@@ -85,7 +85,7 @@ when a write ends inside a frame. Keep cursors with their original topic.
 Only report confirmed byte counts. On a retryable failure leave the
 operation pending. If cancellation leaves the count unknown, close the
 connection. On shutdown stop admission and new reads before draining
-queued replies. The [Linux host contract](../hermes-broker/SPEC.md) gives
+queued replies. The [broker host contract](../hermes-broker/SPEC.md) gives
 one concrete policy for retries, timeouts, worker queues and shutdown.
 
 The [deterministic tests](tests/flows.rs) exercise fragmentation, malformed

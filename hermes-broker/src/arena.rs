@@ -2,28 +2,22 @@
 //! The extent hooks and all payloads live in a single fixed anonymous mapping.
 #![allow(unsafe_code)]
 use std::alloc::{AllocError, Allocator, Layout};
-use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, c_int, c_uint, c_void};
 use std::io::{self, Write};
 use std::ptr::{NonNull, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use tikv_jemalloc_sys::{
+    MALLOCX_ARENA, MALLOCX_TCACHE, MALLOCX_TCACHE_NONE, dallocx, extent_hooks_t, mallctl, mallocx,
+    sallocx,
+};
+
 type Ptr = *mut c_void;
-#[link(name = "libjemalloc.so.2", kind = "dylib", modifiers = "+verbatim")]
-unsafe extern "C" {
-    fn mallctl(name: *const c_char, out: Ptr, len: *mut usize, input: Ptr, size: usize) -> c_int;
-    fn mallocx(n: usize, flags: c_int) -> Ptr;
-    fn sallocx(p: Ptr, flags: c_int) -> usize;
-    fn dallocx(p: Ptr, flags: c_int);
-}
-// jemalloc's extent_hooks_t is the prefix at offset zero. NULL deallocation,
-// destroy, commit, decommit and purge hooks leave the whole mapping intact.
+
+// jemalloc passes the address of the first field back to each callback.
 #[repr(C)]
 struct Source {
-    alloc:
-        unsafe extern "C" fn(*mut Source, Ptr, usize, usize, *mut bool, *mut bool, c_uint) -> Ptr,
-    unused: [Option<extern "C" fn()>; 6],
-    split: extern "C" fn(*mut Source, Ptr, usize, usize, usize, bool, c_uint) -> bool,
-    merge: extern "C" fn(*mut Source, Ptr, usize, Ptr, usize, bool, c_uint) -> bool,
+    hooks: extent_hooks_t,
     next: AtomicUsize,
     len: usize,
 }
@@ -31,7 +25,7 @@ struct Source {
 // False means success. Adjacent ranges in this mapping may be subdivided
 // and joined by jemalloc without changing the backing memory.
 extern "C" fn split(
-    _: *mut Source,
+    _: *mut extent_hooks_t,
     _: Ptr,
     _: usize,
     _: usize,
@@ -42,7 +36,7 @@ extern "C" fn split(
     false
 }
 extern "C" fn merge(
-    _: *mut Source,
+    _: *mut extent_hooks_t,
     _: Ptr,
     _: usize,
     _: Ptr,
@@ -54,7 +48,7 @@ extern "C" fn merge(
 }
 
 unsafe extern "C" fn supply(
-    base: *mut Source,
+    hooks: *mut extent_hooks_t,
     at: Ptr,
     n: usize,
     align: usize,
@@ -62,7 +56,9 @@ unsafe extern "C" fn supply(
     commit: *mut bool,
     _: c_uint,
 ) -> Ptr {
-    // SAFETY: the mapping stays pinned until the arena is destroyed.
+    // SAFETY: hooks is the first field of our repr(C) Source. The mapping
+    // stays pinned until the arena is destroyed.
+    let base = hooks.cast::<Source>();
     let source = unsafe { &*base };
     let mut offset = source.next.load(Ordering::Relaxed);
     loop {
@@ -154,10 +150,12 @@ impl Arena {
         // SAFETY: a fresh page-aligned mapping, large enough for Source.
         unsafe {
             base.write(Source {
-                alloc: supply,
-                unused: [None; 6],
-                split,
-                merge,
+                hooks: extent_hooks_t {
+                    alloc: Some(supply),
+                    split: Some(split),
+                    merge: Some(merge),
+                    ..Default::default()
+                },
                 next: AtomicUsize::new(size_of::<Source>()),
                 len,
             })
@@ -169,7 +167,7 @@ impl Arena {
             cache: None,
             flags: 0,
         };
-        let mut hooks = base.as_ptr();
+        let mut hooks = base.as_ptr().cast::<extent_hooks_t>();
         let mut id = 0;
         control(
             c"arenas.create",
@@ -185,7 +183,7 @@ impl Arena {
         if id >= 2047 || tc >= 4094 {
             return Err(io::Error::other("jemalloc ID overflow"));
         }
-        arena.flags = (((id + 1) << 20) | ((tc + 2) << 8)) as c_int;
+        arena.flags = MALLOCX_ARENA(id as usize) | MALLOCX_TCACHE(tc as usize);
         Ok(arena)
     }
 
@@ -225,7 +223,7 @@ unsafe impl Allocator for Arena {
             || usable > self.len - offset
         {
             // SAFETY: reject any unexpected range without caching it here.
-            unsafe { dallocx(p.as_ptr(), 1 << 8) }; // MALLOCX_TCACHE_NONE
+            unsafe { dallocx(p.as_ptr(), MALLOCX_TCACHE_NONE) };
             return Err(AllocError);
         }
         Ok(NonNull::slice_from_raw_parts(p.cast(), usable))

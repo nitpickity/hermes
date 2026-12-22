@@ -12,7 +12,7 @@ can reject a write before the logical limit. A failed write preserves
 the live entries, ordering, sequence and subscription stream.
 
 The workspace uses Rust 1.100. `hermes-core` builds with Rust’s `core` alone.
-The Linux executable supplies a [bounded jemalloc arena](hermes-broker/src/arena.rs).
+The broker executable supplies a [bounded jemalloc arena](hermes-broker/src/arena.rs).
 Its slot table, history, subscriber snapshots and connection buffers
 have separate budgets.
 
@@ -24,7 +24,7 @@ have separate budgets.
   and exposes one subscriber map after Ready.
 - The [broker](hermes-core/BROKER.md) manages publisher and subscriber
   sessions independently of sockets and clocks.
-- The [Linux host](hermes-broker/README.md) drives one writer over TCP.
+- The [TCP host](hermes-broker/README.md) drives one writer over TCP.
   It supports inline or threaded outbound workers, shared snapshot
   delivery, sequence-based reconnects and bounded shutdown draining.
   Reconnects use retained history or a scan of newer live entries when

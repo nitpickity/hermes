@@ -514,7 +514,7 @@ impl Output {
             self.history.clear();
             return idle;
         }
-        if let Err(e) = linux::wait(&mut self.set, 0) {
+        if let Err(e) = unix::wait(&mut self.set, 0) {
             if matches!(
                 e.kind(),
                 io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory

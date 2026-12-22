@@ -36,24 +36,24 @@ Reader       A=2   B=3   Ready(3)  →  delete A   B=4
   about which values are still live.
 
 Acknowledgements confirm acceptance in RAM. A missing reply leaves the
-outcome unknown. Restarting the Linux server loses the topic.
+outcome unknown. Restarting the broker loses the topic.
 
 ## Workspace
 
 | Crate | Responsibility | Rust dependencies |
 |---|---|---|
 | [hermes-core](hermes-core/README.md) | Storage, expiry, subscriptions, wire format and both protocol state machines | None |
-| [hermes-broker](hermes-broker/README.md) | Runnable and embeddable Linux TCP broker | `hermes-core`, `libc` |
+| [hermes-broker](hermes-broker/README.md) | TCP broker for Linux and macOS | `hermes-core`, `libc`, `tikv-jemalloc-sys` |
 
 For custom transports, [`hermes_core::client`](hermes-core/CLIENT.md) tracks
 publisher acknowledgements and subscriber views. [`hermes_core::broker`](hermes-core/BROKER.md)
-drives publisher sessions, shared snapshots and live delivery. The Linux
+drives publisher sessions, shared snapshots and live delivery. The
 CLI uses a [fixed jemalloc arena](hermes-broker/README.md#sizing).
 
 ## Correctness and verification
 
 The [storage contract](SPEC.md), [client contract](hermes-core/CLIENT-SPEC.md)
-and [Linux host contract](hermes-broker/SPEC.md) spell out the guarantees
+and [broker host contract](hermes-broker/SPEC.md) spell out the guarantees
 and their assumptions. Tests compare storage and subscriber behavior with
 independent reference models and exercise short writes, lag and recovery.
 
@@ -62,8 +62,8 @@ The [implementation status](PLAN.md) summarizes coverage and limits.
 ## Try it
 
 Use Rust 1.100 or later. The workspace pins 1.100.0 via
-[`rust-toolchain.toml`](rust-toolchain.toml). The Linux host and workspace
-tests also need the jemalloc 5 shared library, `libjemalloc.so.2`.
+[`rust-toolchain.toml`](rust-toolchain.toml). The broker builds its own copy of jemalloc.
+Install a C compiler and Make on Linux or the Xcode Command Line Tools on macOS.
 
 Run the [socket-free broker and client](hermes-core/examples/memory.rs)
 with the system allocator.
@@ -72,7 +72,7 @@ with the system allocator.
 cargo run -p hermes-core --example memory
 ```
 
-On Linux, run the [self-contained demo](hermes-broker/examples/demo.rs).
+On Linux or macOS, run the [self-contained demo](hermes-broker/examples/demo.rs).
 It starts the broker, publishes a batch and follows the topic with two
 independent subscribers over loopback TCP.
 
@@ -83,7 +83,7 @@ cargo run -p hermes-broker --example demo
 Both subscribers receive the latest value of `a`, then a live put and a
 delete. The demo checks both subscribers and exits.
 
-On Linux, start the [single-writer TCP broker](hermes-broker/README.md)
+On Linux or macOS, start the [single-writer TCP broker](hermes-broker/README.md)
 on loopback ports 7700 and 7701.
 
 ```sh

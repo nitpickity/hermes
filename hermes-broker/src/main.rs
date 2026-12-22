@@ -1,8 +1,10 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> std::io::Result<()> {
     hermes_broker::run()
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn main() -> std::io::Result<()> {
-    Err(std::io::Error::other("hermes-broker requires Linux"))
+    Err(std::io::Error::other(
+        "hermes-broker requires Linux or macOS",
+    ))
 }

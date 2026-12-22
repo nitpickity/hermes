@@ -1,4 +1,4 @@
-//! Linux poll(2) and process shutdown signals. Keep the ABI boundary here.
+//! Unix poll(2) and process shutdown signals. Keep the ABI boundary here.
 //! Scheduling and readiness rules are documented in hermes-broker/README.md.
 #![allow(unsafe_code)]
 use std::ffi::c_int;
@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(super) use libc::{POLLIN as READ, POLLOUT as WRITE, pollfd as Interest};
 
 pub(super) fn wait(set: &mut [Interest], timeout_ms: c_int) -> io::Result<()> {
-    // SAFETY: poll has exclusive access to this slice for the duration of
-    // the call. Linux nfds_t can represent every slice length.
-    let result = unsafe { libc::poll(set.as_mut_ptr(), set.len() as libc::nfds_t, timeout_ms) };
+    let count = libc::nfds_t::try_from(set.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    // SAFETY: poll has exclusive access to exactly count entries for this call.
+    let result = unsafe { libc::poll(set.as_mut_ptr(), count, timeout_ms) };
     if result < 0 {
         return Err(io::Error::last_os_error());
     }

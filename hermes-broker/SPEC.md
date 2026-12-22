@@ -1,4 +1,4 @@
-# Hermes Linux host contract
+# Hermes broker host contract
 
 The [broker module](../hermes-core/BROKER.md) owns the protocol state
 for each connection. This host drives those sessions over TCP.
@@ -111,7 +111,7 @@ The shared pool reserves one more buffer than the sum of those bounds.
 Only a uniquely owned buffer can be refilled. See [sizing](README.md#sizing)
 for the remaining buffers and limits.
 
-## Linux and the host
+## Host I/O
 
 | Event | Broker response |
 |---|---|
@@ -124,7 +124,7 @@ for the remaining buffers and limits.
 | Earlier wall-clock reading | Keep the prior topic time. A forward jump can expire entries immediately and permanently. |
 | Stop requested | Stop admission and publisher reads once observed. Attempt to drain queued replies for up to five seconds. A timeout returns an error. |
 
-The broker assumes exclusive ownership of descriptors, conforming Linux
+The broker assumes exclusive ownership of descriptors, conforming
 poll and socket results, correct Rust library primitives, and a host
 shutdown predicate that returns promptly without panicking. An I/O error
 does not report a successful byte count. A successful count cannot exceed

@@ -8,7 +8,7 @@ See the [client contract](CLIENT-SPEC.md) and [blocking TCP adapter](examples/su
 ## Try TCP
 
 Run the broker and [client](examples/tcp.rs) in separate terminals on a
-trusted machine. From the workspace root, start the broker on Linux.
+trusted machine. From the workspace root, start the broker on Linux or macOS.
 
 ```sh
 cargo run --release --bin hermes-broker
