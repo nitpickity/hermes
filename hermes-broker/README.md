@@ -37,28 +37,39 @@ Serialize mutations and call `topic.advance(unix_seconds)` even when idle.
 
 ### Subscribers
 
-For TCP, start with `Subscriber::connecting(storage)`. While `request()`
-returns a slice, fill it from the socket and report the count through
-`received(&topic, n)`. Close on EOF or error. The request uses eight bytes
-of the frame buffer. Zero enters the shared join below. A nonzero request
-uses an independent cursor and goes directly to step 3 with no image.
-An embedded host can use `Subscriber::new` to start a shared join directly.
+For TCP, start with `Subscriber::connecting(storage)`. An embedded host
+can use `Subscriber::new(storage)` to join a shared snapshot directly.
+Give each subscriber space for one maximum live frame.
 
-1. Begin a shared `Snapshot` and reserve `topic.snapshot_budget()` bytes for it.
-   Call `step` with the same growing buffer and a positive work budget until
-   ready. Keep the staged prefix intact. A short buffer may need to grow to
-   fit a frame. Abandon the join if the host budget runs out. Keep checking `snapshot.check(&topic)`
-   while the image is cached. Discard a lagged image and close its joiners.
-2. Give each `Subscriber` space for one maximum live frame.
-   Offer the same `snapshot.image(&bytes)` to
-   all its joiners. They may read a staged prefix before the build finishes.
-3. Use `has_pending` to decide whether to request write readiness. Send a
-   prefix of `pending` and call `written(n)` only for bytes accepted. After
-   Ready drains, the subscriber follows the live stream independently.
-   Pass `None` for the image when live. The returned bytes borrow no topic
-   storage, so a host can publish while a write is in flight.
-4. On `TopicError::Lagged`, close the connection. A failed resume
-   requires a fresh snapshot. A stream may end inside a frame.
+Call `subscriber.poll(&topic, image)` for the next action. Pass `None`
+until a shared image is available. Each I/O action borrows the session
+and consumes the offer when progress is reported. The topic stays free
+for publication while a write is in flight.
+
+| Action | Host operation |
+|---|---|
+| `Receive(mut request)` | Read into `request.buffer()`, then call `request.received(&topic, n)`. Close on EOF or error. |
+| `Send(output)` | Write a prefix of `output.bytes()`, then call `output.written(n)`. The next offer retains any unsent bytes. |
+| `AwaitSnapshot` | Start or extend the shared snapshot before polling again. |
+| `Retry` | Schedule another turn. A bounded scan made progress without producing a frame. |
+| `Idle` | Wait for a new publication. |
+
+The eight-byte request selects a shared snapshot at zero or an independent
+catch-up cursor otherwise. A failed resume requires a fresh snapshot.
+For readiness-based scheduling, `is_connecting()` identifies a pending
+request. Once a shared snapshot exists for any joiners, `has_pending`
+checks for delivery work without staging a frame. This includes scan work
+that may yield `Retry`.
+
+For a shared join, reserve `topic.snapshot_budget()` bytes for a new
+`Snapshot`. Call `step` with a positive work budget until ready. A short
+buffer may need to grow to fit a frame. Abandon the join if the host budget
+runs out. Pass `Some(snapshot.image(&bytes)?)` to joining readers, even
+while the snapshot is building. Keep the staged prefix intact and use
+the same snapshot for each reader until it leaves the join. Never splice
+a new image into a partial write. Keep checking `snapshot.check(&topic)`
+while the image is cached. Discard a lagged image and close its joiners.
+Close any lagged live connection, even mid-frame.
 
 For shared live delivery, `continuation()` gives a cursor after all staged
 bytes drain. A worker can take over at that boundary. Copy live bytes

@@ -249,7 +249,7 @@ fn serve_with_poll(
                 Ok(pending) => pending,
                 Err(_) => return false,
             };
-            if !pending && c.state.request().is_none() {
+            if !pending && !c.state.is_connecting() {
                 c.progress = Instant::now();
             } else if c.progress.elapsed() > Duration::from_secs(30) {
                 return false;

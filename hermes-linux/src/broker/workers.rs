@@ -584,8 +584,11 @@ mod tests {
             }
             let mut client = Self::new(socket, HEADER + 2).unwrap();
             let data = image.state.image(&image.bytes).unwrap();
-            let n = client.state.pending(topic, Some(data)).unwrap().len();
-            client.state.written(n).unwrap();
+            let Action::Send(output) = client.state.poll(topic, Some(data)).unwrap() else {
+                panic!("expected initial snapshot")
+            };
+            let n = output.bytes().len();
+            output.written(n).unwrap();
             client
         }
     }

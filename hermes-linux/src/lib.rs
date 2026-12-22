@@ -6,7 +6,7 @@ mod broker;
 use arena::Arena;
 pub use broker::run;
 
-use hermes_broker::{HEADER, Slot, Subscription, Topic, TopicError};
+use hermes_broker::{Action, HEADER, Slot, Subscription, Topic, TopicError};
 #[cfg(test)]
 use hermes_core::Frame;
 use std::io::{self, Read, Write};
@@ -207,12 +207,14 @@ impl Subscriber {
         topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
         snapshot: &mut Option<SharedSnapshot>,
     ) -> io::Result<()> {
-        let input = self.state.request().ok_or(io::ErrorKind::InvalidData)?;
-        let n = self.socket.read(input)?;
+        let Action::Receive(mut request) = self.state.poll(topic, None).map_err(protocol)? else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        let n = self.socket.read(request.buffer())?;
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        self.state.received(topic, n).map_err(protocol)?;
+        request.received(topic, n).map_err(protocol)?;
         self.progress = Instant::now();
         if self.state.joining() && snapshot.is_none() {
             *snapshot = Some(SharedSnapshot::new(topic)?);
@@ -230,12 +232,14 @@ impl Subscriber {
             .map(|s| s.state.image(&s.bytes))
             .transpose()
             .map_err(protocol)?;
-        let data = self.state.pending(topic, image).map_err(protocol)?;
-        if data.is_empty() {
-            return Ok(());
+        match self.state.poll(topic, image).map_err(protocol)? {
+            Action::Send(output) => {
+                let n = write_chunk(&mut self.socket, output.bytes(), budget, &mut self.progress)?;
+                output.written(n).map_err(protocol)
+            }
+            Action::Idle | Action::AwaitSnapshot | Action::Retry => Ok(()),
+            Action::Receive(_) => Err(io::ErrorKind::InvalidData.into()),
         }
-        let n = write_chunk(&mut self.socket, data, budget, &mut self.progress)?;
-        self.state.written(n).map_err(protocol)
     }
 }
 

@@ -6,7 +6,7 @@
 mod delivery;
 mod publisher;
 
-pub use delivery::{Image, Snapshot, Subscriber};
+pub use delivery::{Action, Image, Output, Request, Snapshot, Subscriber};
 pub use hermes_core::{Error as StorageError, HEADER, Slot, Subscription, Topic, TopicError};
 pub use publisher::Publisher;
 

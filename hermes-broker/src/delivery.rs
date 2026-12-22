@@ -107,36 +107,8 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
         Ok(reader)
     }
 
-    pub fn request(&mut self) -> Option<&mut [u8]> {
-        match self.position {
-            Position::Request(used) => Some(&mut self.storage[used..8]),
-            _ => None,
-        }
-    }
-
-    /// Report bytes filled in request(). Discard this session on error.
-    pub fn received(
-        &mut self,
-        topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
-        count: usize,
-    ) -> Result<(), Error> {
-        let Position::Request(used) = self.position else {
-            return Err(Error::InvalidProgress);
-        };
-        if count > 8 - used {
-            return Err(Error::InvalidProgress);
-        }
-        if used + count < 8 {
-            self.position = Position::Request(used + count);
-            return Ok(());
-        }
-        let mut bytes = [0; 8];
-        bytes.copy_from_slice(&self.storage[..8]);
-        self.position = match u64::from_be_bytes(bytes) {
-            0 => Position::Snapshot(None),
-            after => Position::Stream(topic.resume(after)?),
-        };
-        Ok(())
+    pub fn is_connecting(&self) -> bool {
+        matches!(self.position, Position::Request(_))
     }
 
     /// Continue the same live stream after a worker handoff. The first
@@ -181,48 +153,131 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
         }
     }
 
-    /// Offer bytes for one write. Reuse the same image until the reader
-    /// leaves it. On lag close the connection.
-    pub fn pending<'a>(
+    /// Take one bounded step. Keep using the same growing snapshot until
+    /// the join completes. An action borrows the session but never the topic.
+    pub fn poll<'a>(
         &'a mut self,
         topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
         image: Option<Image<'a>>,
-    ) -> Result<&'a [u8], Error> {
-        match &mut self.position {
-            Position::Request(_) => Err(Error::InvalidProgress),
+    ) -> Result<Action<'a>, Error> {
+        let bytes = match &mut self.position {
+            Position::Request(used) => {
+                return Ok(Action::Receive(Request {
+                    used: *used,
+                    position: &mut self.position,
+                    bytes: &mut self.storage[..8],
+                }));
+            }
             Position::Snapshot(next) => {
-                let image = image.ok_or(Error::InvalidProgress)?;
+                let Some(image) = image else {
+                    return Ok(Action::AwaitSnapshot);
+                };
                 topic.has_pending(&image.cursor)?;
                 if image.bytes.len() < self.pending.end {
                     return Err(Error::InvalidProgress);
                 }
                 self.pending.end = image.bytes.len();
                 *next = image.cursor.is_ready().then_some(image.cursor);
-                Ok(&image.bytes[self.pending.clone()])
+                if self.pending.is_empty() {
+                    return Ok(Action::AwaitSnapshot);
+                }
+                &image.bytes[self.pending.clone()]
             }
             Position::Stream(cursor) => {
                 if self.pending.is_empty() {
                     let n = topic.read(cursor, &mut self.storage)?;
+                    if n == 0 {
+                        return Ok(if topic.has_pending(cursor)? {
+                            Action::Retry
+                        } else {
+                            Action::Idle
+                        });
+                    }
                     self.pending = 0..n;
                 } else {
                     topic.has_pending(cursor)?;
                 }
-                Ok(&self.storage[self.pending.clone()])
+                &self.storage[self.pending.clone()]
             }
-        }
+        };
+        Ok(Action::Send(Output {
+            position: &mut self.position,
+            pending: &mut self.pending,
+            bytes,
+        }))
+    }
+}
+
+/// Drop an offer without reporting progress only if no bytes were transferred.
+#[must_use]
+pub enum Action<'a> {
+    Receive(Request<'a>),
+    Send(Output<'a>),
+    /// Provide a shared snapshot or extend its staged prefix.
+    AwaitSnapshot,
+    /// Scan work remains. Schedule another turn without waiting for new data.
+    Retry,
+    /// Caught up. Wait for a publication.
+    Idle,
+}
+
+/// An incomplete subscription request. Report a read at most once.
+pub struct Request<'a> {
+    used: usize,
+    position: &'a mut Position,
+    bytes: &'a mut [u8],
+}
+
+impl Request<'_> {
+    pub fn buffer(&mut self) -> &mut [u8] {
+        &mut self.bytes[self.used..]
     }
 
-    /// Report only the accepted prefix. Dropping an offer leaves it pending.
-    pub fn written(&mut self, count: usize) -> Result<(), Error> {
-        if count > self.pending.len() {
+    /// Commit only bytes filled in buffer(). Close the session on resume failure.
+    pub fn received(
+        self,
+        topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
+        count: usize,
+    ) -> Result<(), Error> {
+        if count > 8 - self.used {
+            return Err(Error::InvalidProgress);
+        }
+        if self.used + count < 8 {
+            *self.position = Position::Request(self.used + count);
+            return Ok(());
+        }
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(self.bytes);
+        *self.position = match u64::from_be_bytes(bytes) {
+            0 => Position::Snapshot(None),
+            after => Position::Stream(topic.resume(after)?),
+        };
+        Ok(())
+    }
+}
+
+/// A nonempty offer. Reporting progress consumes it even on a short write.
+pub struct Output<'a> {
+    position: &'a mut Position,
+    pending: &'a mut Range<usize>,
+    bytes: &'a [u8],
+}
+
+impl Output<'_> {
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes
+    }
+
+    pub fn written(self, count: usize) -> Result<(), Error> {
+        if count > self.bytes.len() {
             return Err(Error::InvalidProgress);
         }
         self.pending.start += count;
-        if self.pending.is_empty()
-            && let Position::Snapshot(Some(cursor)) = self.position
+        if count == self.bytes.len()
+            && let Position::Snapshot(Some(cursor)) = *self.position
         {
-            self.position = Position::Stream(cursor);
-            self.pending = 0..0;
+            *self.position = Position::Stream(cursor);
+            *self.pending = 0..0;
         }
         Ok(())
     }

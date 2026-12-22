@@ -1,5 +1,22 @@
-use hermes_broker::{Error, HEADER, Publisher, Slot, Snapshot, Subscriber, Topic, TopicError};
+use hermes_broker::{
+    Action, Error, HEADER, Output, Publisher, Request, Slot, Snapshot, Subscriber, Topic,
+    TopicError,
+};
 use hermes_core::{Entry, Frame};
+fn send(action: Action<'_>) -> Output<'_> {
+    let Action::Send(output) = action else {
+        panic!("expected output")
+    };
+    output
+}
+
+fn receive(action: Action<'_>) -> Request<'_> {
+    let Action::Receive(request) = action else {
+        panic!("expected request")
+    };
+    request
+}
+
 fn put(seq: u64, key: &[u8]) -> Frame<'_> {
     Frame::Put(Entry {
         seq,
@@ -21,18 +38,16 @@ fn a_missing_removal_key_stops_delivery_before_a_reused_slot() {
     topic.put(b"a", b"v", 9).unwrap();
     let mut storage = [0; HEADER + 2];
     let mut reader = Subscriber::connecting(&mut storage[..]).unwrap();
-    reader
-        .request()
-        .unwrap()
-        .copy_from_slice(&1u64.to_be_bytes());
-    reader.received(&topic, 8).unwrap();
+    let mut request = receive(reader.poll(&topic, None).unwrap());
+    request.buffer().copy_from_slice(&1u64.to_be_bytes());
+    request.received(&topic, 8).unwrap();
     topic.delete(b"a").unwrap();
     topic.put(b"b", b"v", 9).unwrap();
     topic.delete(b"b").unwrap();
     topic.put(b"c", b"v", 9).unwrap();
     assert_eq!(
-        reader.pending(&topic, None),
-        Err(Error::Topic(TopicError::Lagged))
+        reader.poll(&topic, None).err(),
+        Some(Error::Topic(TopicError::Lagged))
     );
 }
 
@@ -134,11 +149,9 @@ fn shared_join_short_writes_lag_and_fresh_recovery() {
     let mut early = Subscriber::new(vec![0; 128]).unwrap();
     let mut late = Subscriber::new(vec![0; 128]).unwrap();
     let partial = snapshot.image(&bytes).unwrap();
-    assert_eq!(
-        early.pending(&topic, Some(partial)).unwrap(),
-        wire(put(1, b"a"))
-    );
-    early.written(1).unwrap();
+    let output = send(early.poll(&topic, Some(partial)).unwrap());
+    assert_eq!(output.bytes(), wire(put(1, b"a")));
+    output.written(1).unwrap();
     topic.delete(b"a").unwrap();
     snapshot.step(&topic, &mut bytes, 16).unwrap();
     let full = snapshot.image(&bytes).unwrap();
@@ -148,32 +161,43 @@ fn shared_join_short_writes_lag_and_fresh_recovery() {
         wire(Frame::Ready { head: 2 }),
     ]
     .concat();
-    assert_eq!(early.pending(&topic, Some(full)).unwrap(), &expected[1..]);
-    assert_eq!(late.pending(&topic, Some(full)).unwrap(), expected);
-    early.written(expected.len() - 1).unwrap();
+    let output = send(early.poll(&topic, Some(full)).unwrap());
+    assert_eq!(output.bytes(), &expected[1..]);
+    assert_eq!(
+        send(late.poll(&topic, Some(full)).unwrap()).bytes(),
+        expected
+    );
+    output.written(expected.len() - 1).unwrap();
     topic.put(b"b", b"v", u64::MAX).unwrap();
     // One exact-fit publication still leaves the continuation usable.
-    assert_eq!(late.pending(&topic, Some(full)).unwrap(), expected);
-    assert_eq!(early.pending(&topic, None).unwrap(), wire(put(3, b"b")));
-    early.written(1).unwrap();
+    assert_eq!(
+        send(late.poll(&topic, Some(full)).unwrap()).bytes(),
+        expected
+    );
+    let output = send(early.poll(&topic, None).unwrap());
+    assert_eq!(output.bytes(), wire(put(3, b"b")));
+    output.written(1).unwrap();
     for _ in 0..2 {
         topic.put(b"b", b"v", u64::MAX).unwrap();
     }
     assert_eq!(
-        late.pending(&topic, Some(full)),
-        Err(Error::Topic(TopicError::Lagged))
+        late.poll(&topic, Some(full)).err(),
+        Some(Error::Topic(TopicError::Lagged))
     );
     assert_eq!(
-        early.pending(&topic, None),
-        Err(Error::Topic(TopicError::Lagged))
+        early.poll(&topic, None).err(),
+        Some(Error::Topic(TopicError::Lagged))
     );
     let mut early = Subscriber::new(vec![0; 128]).unwrap();
     let mut fresh = Snapshot::new(&topic);
     fresh.step(&topic, &mut bytes, 16).unwrap();
     assert_eq!(
-        early
-            .pending(&topic, Some(fresh.image(&bytes).unwrap()))
-            .unwrap(),
+        send(
+            early
+                .poll(&topic, Some(fresh.image(&bytes).unwrap()))
+                .unwrap()
+        )
+        .bytes(),
         [wire(put(5, b"b")), wire(Frame::Ready { head: 5 })].concat()
     );
 }
@@ -205,8 +229,9 @@ fn handoff_at_every_byte_preserves_the_stream_through_a_delete() {
         let mut reader = Subscriber::resume(buf, end, n).unwrap();
         let mut received = batch[..sent].to_vec();
         while reader.has_pending(&topic, None).unwrap() {
-            received.push(reader.pending(&topic, None).unwrap()[0]);
-            reader.written(1).unwrap();
+            let output = send(reader.poll(&topic, None).unwrap());
+            received.push(output.bytes()[0]);
+            output.written(1).unwrap();
         }
         assert_eq!(received, [&batch[..], &delete].concat());
     }
@@ -222,30 +247,102 @@ fn fragmented_subscription_request_never_hands_off_before_ready_is_sent() {
         for after in [0u64, 1] {
             let bytes = after.to_be_bytes();
             let mut reader = Subscriber::connecting(vec![0; HEADER + 2]).unwrap();
-            reader.request().unwrap()[..split].copy_from_slice(&bytes[..split]);
-            reader.received(&topic, split).unwrap();
+            let mut request = receive(reader.poll(&topic, None).unwrap());
+            request.buffer()[..split].copy_from_slice(&bytes[..split]);
+            request.received(&topic, split).unwrap();
             assert!(!reader.joining());
             assert!(!reader.has_pending(&topic, None).unwrap());
             assert_eq!(
-                reader.received(&topic, 9 - split),
+                receive(reader.poll(&topic, None).unwrap()).received(&topic, 9 - split),
                 Err(Error::InvalidProgress)
             );
-            reader.request().unwrap().copy_from_slice(&bytes[split..]);
-            reader.received(&topic, 8 - split).unwrap();
-            assert!(reader.request().is_none());
+            let mut request = receive(reader.poll(&topic, None).unwrap());
+            request.buffer().copy_from_slice(&bytes[split..]);
+            request.received(&topic, 8 - split).unwrap();
+            assert!(!reader.is_connecting());
             assert_eq!(reader.joining(), after == 0);
             if after == 0 {
+                assert!(matches!(
+                    reader.poll(&topic, None),
+                    Ok(Action::AwaitSnapshot)
+                ));
                 continue;
             }
             assert!(reader.continuation().is_none());
-            assert_eq!(
-                reader.pending(&topic, None).unwrap(),
-                wire(Frame::Ready { head: 1 })
-            );
-            reader.written(HEADER - 1).unwrap();
+            let output = send(reader.poll(&topic, None).unwrap());
+            assert_eq!(output.bytes(), wire(Frame::Ready { head: 1 }));
+            output.written(HEADER - 1).unwrap();
             assert!(reader.continuation().is_none());
-            reader.written(1).unwrap();
+            send(reader.poll(&topic, None).unwrap()).written(1).unwrap();
             assert!(reader.continuation().is_some());
         }
     }
+}
+
+#[test]
+fn dropped_offers_and_invalid_counts_do_not_commit_progress() {
+    let mut slots = [Slot::EMPTY];
+    let mut history = [0; 128];
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, 0).unwrap();
+    let mut reader = Subscriber::connecting(vec![0; HEADER + 2]).unwrap();
+    receive(reader.poll(&topic, None).unwrap())
+        .buffer()
+        .fill(42);
+    let mut request = receive(reader.poll(&topic, None).unwrap());
+    request.buffer().copy_from_slice(&0u64.to_be_bytes());
+    request.received(&topic, 8).unwrap();
+
+    let mut snapshot = Snapshot::new(&topic);
+    let mut bytes = [0; HEADER];
+    assert!(matches!(
+        reader.poll(&topic, Some(snapshot.image(&bytes).unwrap())),
+        Ok(Action::AwaitSnapshot)
+    ));
+    snapshot.step(&topic, &mut bytes, 1).unwrap();
+    let image = snapshot.image(&bytes).unwrap();
+    let output = send(reader.poll(&topic, Some(image)).unwrap());
+    assert_eq!(output.written(HEADER + 1), Err(Error::InvalidProgress));
+    assert!(reader.joining());
+    send(reader.poll(&topic, Some(image)).unwrap())
+        .written(HEADER)
+        .unwrap();
+    assert!(matches!(reader.poll(&topic, None), Ok(Action::Idle)));
+
+    topic.put(b"a", b"v", u64::MAX).unwrap();
+    let first = wire(put(1, b"a"));
+    assert_eq!(send(reader.poll(&topic, None).unwrap()).bytes(), first);
+    let output = send(reader.poll(&topic, None).unwrap());
+    topic.delete(b"a").unwrap();
+    assert_eq!(output.bytes(), first);
+    output.written(1).unwrap();
+    let output = send(reader.poll(&topic, None).unwrap());
+    assert_eq!(output.bytes(), &first[1..]);
+    output.written(first.len() - 1).unwrap();
+    assert_eq!(
+        send(reader.poll(&topic, None).unwrap()).bytes(),
+        wire(Frame::Delete { seq: 2, key: b"a" })
+    );
+}
+
+#[test]
+fn superseded_references_yield_without_waiting_for_a_new_write() {
+    let mut slots = [Slot::EMPTY];
+    let mut history = [0; 16 * 300];
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, 0).unwrap();
+    topic.put(b"a", b"v", u64::MAX).unwrap();
+    let mut reader = Subscriber::connecting(vec![0; HEADER + 2]).unwrap();
+    let mut request = receive(reader.poll(&topic, None).unwrap());
+    request.buffer().copy_from_slice(&1u64.to_be_bytes());
+    request.received(&topic, 8).unwrap();
+    for _ in 0..300 {
+        topic.put(b"a", b"v", u64::MAX).unwrap();
+    }
+    assert!(matches!(reader.poll(&topic, None), Ok(Action::Retry)));
+    let output = send(reader.poll(&topic, None).unwrap());
+    assert_eq!(output.bytes(), wire(put(301, b"a")));
+    output.written(HEADER + 2).unwrap();
+    assert_eq!(
+        send(reader.poll(&topic, None).unwrap()).bytes(),
+        wire(Frame::Ready { head: 301 })
+    );
 }

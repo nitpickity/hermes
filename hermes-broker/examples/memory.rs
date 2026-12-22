@@ -1,5 +1,5 @@
 //! One topic, publisher and subscriber. No sockets, clocks or runtime.
-use hermes_broker::{Error, HEADER, Publisher, Slot, Snapshot, Subscriber, Topic};
+use hermes_broker::{Action, Error, HEADER, Publisher, Slot, Snapshot, Subscriber, Topic};
 use hermes_client::{Ack, Batch, Subscriber as Client};
 use hermes_core::Frame;
 
@@ -20,14 +20,16 @@ fn main() -> Result<(), Error> {
     while !snapshot.is_ready() {
         snapshot.step(&topic, &mut bytes, 16)?;
     }
-    let initial = reader.pending(&topic, Some(snapshot.image(&bytes)?))?;
+    let Action::Send(initial) = reader.poll(&topic, Some(snapshot.image(&bytes)?))? else {
+        return Err(Error::InvalidProgress);
+    };
     let mut client_slots = [Slot::EMPTY; 4];
     let mut client = Client::new(&mut client_slots, std::alloc::System, 128, 0).unwrap();
-    let (ready, rest) = Frame::decode(initial).unwrap().unwrap();
+    let (ready, rest) = Frame::decode(initial.bytes()).unwrap().unwrap();
     assert!(rest.is_empty());
     client.apply(ready).unwrap();
     assert!(client.is_live());
-    reader.written(HEADER)?;
+    initial.written(HEADER)?;
 
     // Simulate two reads of one client command.
     let mut buf = [0; 64];
@@ -43,11 +45,17 @@ fn main() -> Result<(), Error> {
 
     // The host can stop after any short write and resume on the next turn.
     let mut delivered = Vec::new();
-    while reader.has_pending(&topic, None)? {
-        let data = reader.pending(&topic, None)?;
-        let n = data.len().min(7);
-        delivered.extend_from_slice(&data[..n]);
-        reader.written(n)?;
+    loop {
+        match reader.poll(&topic, None)? {
+            Action::Send(output) => {
+                let n = output.bytes().len().min(7);
+                delivered.extend_from_slice(&output.bytes()[..n]);
+                output.written(n)?;
+            }
+            Action::Idle => break,
+            Action::Retry => continue,
+            _ => return Err(Error::InvalidProgress),
+        }
     }
     let (update, rest) = Frame::decode(&delivered).unwrap().unwrap();
     assert!(rest.is_empty());
