@@ -3,6 +3,11 @@
 `hermes-linux` supplies sockets, scheduling, allocation and clocks for the
 [Sans-I/O broker](../hermes-broker/README.md). The executable is named `hermes-broker`.
 
+The host uses `std` for sockets, threads and bounded channels. The
+`libc` crate supplies Linux bindings for polling, signal handling and
+anonymous memory mappings. Hermes manages shared snapshots, outbound
+batches and slow-reader handoff.
+
 Use Rust 1.100 or later and the system jemalloc 5 shared library
 (`libjemalloc.so.2`). Run from the workspace root on Linux. Use a trusted
 network. Traffic is plaintext and unauthenticated. A successful acknowledgement means the

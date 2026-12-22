@@ -532,14 +532,14 @@ impl Output {
             let Some(event) = ready.next() else {
                 return false;
             };
-            if event.ready & !WRITE != 0 {
+            if event.revents & !WRITE != 0 {
                 return false;
             }
             if p.batch != self.end {
                 if now.duration_since(p.progress) >= Duration::from_secs(30) {
                     return false;
                 }
-                if event.ready == WRITE {
+                if event.revents == WRITE {
                     match p.write(&self.history, start, self.budget) {
                         Ok(()) => {
                             p.progress = now;

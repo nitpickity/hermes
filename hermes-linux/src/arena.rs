@@ -15,11 +15,6 @@ unsafe extern "C" {
     fn sallocx(p: Ptr, flags: c_int) -> usize;
     fn dallocx(p: Ptr, flags: c_int);
 }
-unsafe extern "C" {
-    fn mmap(addr: Ptr, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: isize) -> Ptr;
-    fn munmap(addr: Ptr, len: usize) -> c_int;
-}
-
 // jemalloc's extent_hooks_t is the prefix at offset zero. NULL deallocation,
 // destroy, commit, decommit and purge hooks leave the whole mapping intact.
 #[repr(C)]
@@ -134,16 +129,25 @@ impl Arena {
                 "invalid arena size",
             ));
         }
-        // SAFETY: Linux PROT_READ | PROT_WRITE and MAP_PRIVATE | MAP_ANONYMOUS.
-        // No requested address, file descriptor or offset.
-        let raw = unsafe { mmap(null_mut(), len, 3, 0x22, -1, 0) };
-        if raw.addr() == usize::MAX {
+        // SAFETY: private anonymous mapping with no requested address,
+        // file descriptor or offset. The arena owns it until destruction.
+        let raw = unsafe {
+            libc::mmap(
+                null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
         let Some(base) = NonNull::new(raw.cast::<Source>()) else {
             // SAFETY: a successful mapping at address zero cannot host Rust references.
             unsafe {
-                munmap(raw, len);
+                libc::munmap(raw, len);
             }
             return Err(io::Error::other("null arena mapping"));
         };
@@ -257,7 +261,7 @@ impl Arena {
             )?;
         }
         // SAFETY: no allocator or hook can use the mapping after destruction.
-        if unsafe { munmap(self.base.as_ptr().cast(), self.len) } != 0 {
+        if unsafe { libc::munmap(self.base.as_ptr().cast(), self.len) } != 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())

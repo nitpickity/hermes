@@ -166,7 +166,7 @@ fn watch(socket: &impl AsRawFd, events: i16) -> Interest {
     Interest {
         fd: socket.as_raw_fd(),
         events,
-        ready: 0,
+        revents: 0,
     }
 }
 
@@ -293,7 +293,7 @@ fn serve_with_poll(
         }
         let mut reads = set[2..boundary].iter();
         clients.retain_mut(|c| {
-            match reads.next().map(|p| p.ready) {
+            match reads.next().map(|p| p.revents) {
                 Some(0) => true,
                 Some(WRITE) => keep(c.write_resumable(
                     topic,
@@ -310,11 +310,11 @@ fn serve_with_poll(
             let Some(event) = writes.next() else {
                 return false;
             };
-            if event.ready == 0 {
+            if event.revents == 0 {
                 return true;
             }
             // An error or hangup alone is not permission to read a command.
-            event.ready & event.events != 0 && w.service(topic, limits.budget)
+            event.revents & event.events != 0 && w.service(topic, limits.budget)
         });
         retry_delivery = workers.distribute(topic);
         worker_timeout = workers.pump();
@@ -329,11 +329,11 @@ fn serve_with_poll(
         }
         // An exceptional listener event must not cause an accept spin.
         for (listener, failed) in set[..2].iter().zip(&mut retry) {
-            if listener.ready != 0 && listener.ready & READ == 0 {
+            if listener.revents != 0 && listener.revents & READ == 0 {
                 *failed = Some(Instant::now());
             }
         }
-        if set[0].ready & READ != 0 {
+        if set[0].revents & READ != 0 {
             admit(&incoming, &mut retry[0], |socket| {
                 if writers.len() < limits.publishers
                     && let Ok(w) = Publisher::new(socket, limits.receive, limits.frame)
@@ -342,7 +342,7 @@ fn serve_with_poll(
                 }
             });
         }
-        if set[1].ready & READ != 0 {
+        if set[1].revents & READ != 0 {
             admit(&outgoing, &mut retry[1], |socket| {
                 if clients.len() + workers.active() >= limits.subscribers
                     || socket.set_nonblocking(true).is_err()
@@ -411,7 +411,7 @@ fn drain_replies(
             return Err(io::ErrorKind::TimedOut.into());
         }
         let mut events = set.iter();
-        writers.retain_mut(|w| match events.next().map(|event| event.ready) {
+        writers.retain_mut(|w| match events.next().map(|event| event.revents) {
             Some(0) => true,
             Some(bits) if bits & WRITE != 0 => keep(w.flush_ack()) && !w.state.pending().is_empty(),
             _ => false,
@@ -604,9 +604,9 @@ mod tests {
             |set, _| {
                 polls += 1;
                 match polls {
-                    1 => set[0].ready = READ,
+                    1 => set[0].revents = READ,
                     2 => {
-                        set[2].ready = READ;
+                        set[2].revents = READ;
                         stop.set(true);
                     }
                     _ => panic!("resumed polling after stop"),
@@ -661,7 +661,7 @@ mod tests {
                     seconds.set(seconds.get() + 1);
                     assert!(seconds.get() <= 5);
                     if writable && seconds.get() >= 2 {
-                        set[0].ready = WRITE;
+                        set[0].revents = WRITE;
                     }
                     Ok(())
                 },
@@ -713,26 +713,26 @@ mod tests {
             |set, timeout| {
                 assert!(start.elapsed() < Duration::from_secs(3));
                 if set.len() == 2 {
-                    set[0].ready = READ;
-                    set[1].ready = READ;
+                    set[0].revents = READ;
+                    set[1].revents = READ;
                     return Ok(());
                 }
                 if set.len() == 4 && set[2].events == READ {
-                    set[2].ready = READ;
+                    set[2].revents = READ;
                     return Ok(());
                 }
                 if !sent {
                     // Drain the partial command with Ready withheld, then
                     // release Ready and the last byte in the same turn.
                     linux::wait(&mut set[3..], 0)?;
-                    if set[3].ready != 0 {
+                    if set[3].revents != 0 {
                         return Ok(());
                     }
                     writer.write_all(&command[HEADER - 1..])?;
                     sent = true;
                     linux::wait(&mut set[3..], 1000)?;
-                    assert_eq!(set[3].ready, READ);
-                    set[2].ready = WRITE;
+                    assert_eq!(set[3].revents, READ);
+                    set[2].revents = WRITE;
                     return Ok(());
                 }
                 if set.len() > 1 && set.last().unwrap().events == WRITE {
@@ -794,12 +794,12 @@ mod tests {
                         flushing = true;
                         if let Some(fault) = faults.next() {
                             // Results of a failed wait are unusable even if bits are set.
-                            publisher.ready = WRITE;
+                            publisher.revents = WRITE;
                             return Err(fault.into());
                         }
                     } else if flushing {
                         assert_eq!(faults.len(), 0);
-                        publisher.ready = READ;
+                        publisher.revents = READ;
                         return Err(io::ErrorKind::InvalidInput.into());
                     }
                 }
