@@ -1,5 +1,10 @@
 # hermes-core
 
+The [client](CLIENT.md) and [broker](BROKER.md) modules implement the
+two sides of the wire protocol. Both use caller-owned buffers and forbid
+unsafe code. The [in-memory example](examples/memory.rs) connects them
+without a socket or runtime.
+
 Use `Log` for standalone storage or [`Topic`](TOPIC.md) for rolling snapshots
 and live updates. Create an empty topic with `Topic::new` or supply an
 existing log with `Topic::from_log`. The host owns the buffers, sockets and clock.
@@ -48,7 +53,7 @@ fn main() -> Result<(), Error> {
 reference works even when the allocator itself cannot be copied.
 The example uses `System` for simplicity. Its eight-byte limit counts
 live keys and values. For a physical memory bound, supply a fixed pool
-or a dedicated arena such as the [Linux broker's](../hermes-linux/src/arena.rs).
+or a dedicated arena such as the [Linux broker's](../hermes-broker/src/arena.rs).
 Budget slots and external allocator metadata separately.
 
 One block holds a key and value together. An empty pair needs no block.

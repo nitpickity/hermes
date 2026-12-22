@@ -7,5 +7,5 @@ rust-version = "1.100"
 [dependencies]
 hermes-core = { path = "../hermes-core" }
 
-[dev-dependencies]
-hermes-client = { path = "../hermes-client" }
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

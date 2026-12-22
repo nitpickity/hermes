@@ -204,7 +204,7 @@ sender can use a single frame buffer.
 ## Try it
 
 ```sh
-cargo run -p hermes-linux --example demo
+cargo run -p hermes-broker --example demo
 cargo test -p hermes-core --test simulation
 ```
 
@@ -212,4 +212,4 @@ The [simulation](tests/simulation.rs) checks snapshots and live updates
 against a reference map using explicit time and byte budgets. The clock
 skew cases also apply frames to a fixed-capacity `Log`.
 
-See the [client guide](../hermes-client/README.md#wire-format) for the frame layout.
+See the [client guide](CLIENT.md#wire-format) for the frame layout.

@@ -11,8 +11,8 @@ The [storage contract](SPEC.md) defines an upper bound. An allocator
 can reject a write before the logical limit. A failed write preserves
 the live entries, ordering, sequence and subscription stream.
 
-The workspace uses Rust 1.100. The three libraries build with `core`
-alone. The Linux executable supplies a [bounded jemalloc arena](hermes-linux/src/arena.rs).
+The workspace uses Rust 1.100. `hermes-core` builds with Rust’s `core` alone.
+The Linux executable supplies a [bounded jemalloc arena](hermes-broker/src/arena.rs).
 Its slot table, history, subscriber snapshots and connection buffers
 have separate budgets.
 
@@ -20,11 +20,11 @@ have separate budgets.
 
 - The [topic](hermes-core/TOPIC.md) combines a rolling snapshot, bounded
   replay, a Ready marker and ordered live updates.
-- The [client](hermes-client/SPEC.md) tracks ordered publisher outcomes
+- The [client](hermes-core/CLIENT-SPEC.md) tracks ordered publisher outcomes
   and exposes one subscriber map after Ready.
-- The [broker](hermes-broker/README.md) manages publisher and subscriber
+- The [broker](hermes-core/BROKER.md) manages publisher and subscriber
   sessions independently of sockets and clocks.
-- The [Linux host](hermes-linux/README.md) drives one writer over TCP.
+- The [Linux host](hermes-broker/README.md) drives one writer over TCP.
   It supports inline or threaded outbound workers, shared snapshot
   delivery, sequence-based reconnects and bounded shutdown draining.
   Reconnects use retained history or a scan of newer live entries when
@@ -41,8 +41,8 @@ expiry, short buffers and loss of either references or removal keys.
 
 ```sh
 cargo test -p hermes-core --test simulation --test topic
-cargo test -p hermes-broker --test flows
-cargo test -p hermes-linux --lib
+cargo test -p hermes-core --test flows
+cargo test -p hermes-broker --lib
 ```
 
 ## TODO — core benchmarks and memory safety
@@ -87,6 +87,6 @@ least one consumer to retain the final state through the restart.
 
 The [structural tests](hermes-core/src/log/tests.rs), [reference map](hermes-core/tests/storage.rs)
 and [allocator tests](hermes-core/tests/allocator.rs) check bounded cases.
-The [client model](hermes-client/tests/state.rs) and [host checks](hermes-linux/SPEC.md#evidence)
+The [client model](hermes-core/tests/state.rs) and [host checks](hermes-broker/SPEC.md#evidence)
 exercise delivery and failure handling. They do not prove memory safety,
 panic freedom, or correctness for all inputs and thread schedules.

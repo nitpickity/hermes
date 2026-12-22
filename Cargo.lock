@@ -6,30 +6,13 @@ version = 4
 name = "hermes-broker"
 version = "0.1.0"
 dependencies = [
- "hermes-client",
  "hermes-core",
-]
-
-[[package]]
-name = "hermes-client"
-version = "0.1.0"
-dependencies = [
- "hermes-core",
+ "libc",
 ]
 
 [[package]]
 name = "hermes-core"
 version = "0.1.0"
-
-[[package]]
-name = "hermes-linux"
-version = "0.1.0"
-dependencies = [
- "hermes-broker",
- "hermes-client",
- "hermes-core",
- "libc",
-]
 
 [[package]]
 name = "libc"

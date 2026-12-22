@@ -1,3 +1,3 @@
 [workspace]
-members = ["hermes-core", "hermes-client", "hermes-broker", "hermes-linux"]
+members = ["hermes-core", "hermes-broker"]
 resolver = "3"
