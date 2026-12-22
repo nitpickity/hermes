@@ -136,7 +136,7 @@ fn stale_scan_cannot_read_a_free_slot_after_storage_reuse() {
     let mut scan = {
         let mut log = Log::new(&mut slots, std::alloc::System, 2, 0).unwrap();
         log.put(b"A", b"x", 10).unwrap();
-        log.scan()
+        log.scan(0)
     };
     // Scan has no lifetime parameter. Even an invalid cross-log resume
     // must not use the old blocks after storage reuse.

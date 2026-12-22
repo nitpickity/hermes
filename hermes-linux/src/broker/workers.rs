@@ -30,7 +30,7 @@ struct State {
 
 struct Worker {
     returned: mpsc::Receiver<Subscriber>,
-    // First byte not yet queued for this worker.
+    // Sequence cursor after the last queued batch or skipped reference.
     cursor: Option<Subscription>,
     state: Arc<State>,
     capacity: usize,
@@ -69,7 +69,7 @@ pub(super) fn pool_layout(limits: &Limits) -> io::Result<PoolLayout> {
         .ok_or_else(|| invalid("worker queue overflow"))?;
     Ok(PoolLayout {
         batches,
-        bytes_per_batch: limits.budget.max(limits.frame).min(limits.ring),
+        bytes_per_batch: limits.budget.max(limits.frame),
     })
 }
 
@@ -138,7 +138,7 @@ impl Workers {
                 i += 1;
                 continue;
             };
-            if !topic.pending(&reader).is_ok_and(|bytes| bytes.is_empty()) {
+            if topic.has_pending(&reader) != Ok(false) {
                 i += 1;
                 continue;
             }
@@ -207,12 +207,12 @@ impl Workers {
                 worker.cursor = None;
                 continue;
             }
-            match topic.pending(&start) {
+            match topic.has_pending(&start) {
                 Err(_) => {
                     worker.invalidate();
                     continue;
                 }
-                Ok(bytes) if bytes.is_empty() || worker.state.busy.load(Ordering::Acquire) => {
+                Ok(pending) if !pending || worker.state.busy.load(Ordering::Acquire) => {
                     continue;
                 }
                 Ok(_) => {}
@@ -226,6 +226,11 @@ impl Workers {
                 if worker.cursor != Some(start) || worker.state.busy.load(Ordering::Acquire) {
                     continue;
                 }
+                if batch.is_empty() {
+                    // Only superseded references were examined.
+                    worker.cursor = Some(end);
+                    continue;
+                }
                 worker.state.busy.store(true, Ordering::Release);
                 match worker.send.try_send(Message::Data(batch.clone(), end)) {
                     Ok(()) => worker.cursor = Some(end),
@@ -236,10 +241,9 @@ impl Workers {
                 }
             }
         }
-        self.workers.iter().any(|w| {
-            w.cursor
-                .is_some_and(|r| topic.pending(&r).is_ok_and(|bytes| !bytes.is_empty()))
-        })
+        self.workers
+            .iter()
+            .any(|w| w.cursor.is_some_and(|r| topic.has_pending(&r) == Ok(true)))
     }
 }
 
@@ -257,17 +261,19 @@ fn stage<'a>(
 ) -> Option<&'a Batch> {
     let batch = pool.iter_mut().find(|b| Arc::strong_count(b) == 1)?;
     let buf = Arc::get_mut(batch)?;
-    // A live chunk may end anywhere. Copy at most two slices across wrap.
-    buf.clear();
-    for _ in 0..2 {
-        let bytes = topic.pending(reader).ok()?;
-        let n = bytes.len().min(buf.capacity() - buf.len());
-        if n == 0 {
-            break;
+    // Encode once for workers at the same sequence. Publish only complete
+    // frames. A short write is resumed from this immutable batch.
+    buf.resize(buf.capacity(), 0);
+    let mut used = 0;
+    for _ in 0..SCAN_STEPS {
+        match topic.read(reader, &mut buf[used..]) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(TopicError::FrameTooLarge) if used != 0 => break,
+            Err(_) => return None,
         }
-        buf.extend_from_slice(&bytes[..n]);
-        topic.written(reader, n).ok()?;
     }
+    buf.truncate(used);
     Some(batch)
 }
 
@@ -643,8 +649,10 @@ mod tests {
         assert_eq!(output.peers[0].offset, 5);
         output.receive(Message::Join(fast), &state);
         topic.delete(b"k").unwrap();
-        let second = Arc::new(topic.pending(&cursor).unwrap().to_vec());
-        topic.written(&mut cursor, second.len()).unwrap();
+        let mut bytes = vec![0; HEADER + 2];
+        let n = topic.read(&mut cursor, &mut bytes).unwrap();
+        bytes.truncate(n);
+        let second = Arc::new(bytes);
         output.receive(Message::Data(second.clone(), cursor), &state);
         assert_eq!(output.peers.len(), 1);
         for _ in 0..20 {
@@ -799,23 +807,15 @@ mod tests {
             .busy
             .store(false, Ordering::Release);
         topic.put(b"k", b"b", 9).unwrap();
-        assert!(workers.distribute(&topic));
+        assert!(!workers.distribute(&topic));
         read(1, 2);
-        // The slow worker has only staged the first chunk. A late socket
-        // cannot join it before its second chunk is queued.
+        // The slow worker coalesces both writes into the newer value.
+        // The late socket still joins only at the current head.
         let (socket, _client) = pair();
         let mut clients = vec![Subscriber::live(socket, &topic)];
         workers.handoff(&mut clients, &topic);
         assert!(clients.is_empty());
         assert!(matches!(inboxes[1].try_recv(), Ok(Message::Join(_))));
-        read(0, 1);
-        assert!(workers.distribute(&topic));
-        assert!(inboxes[0].try_recv().is_err());
-        workers.workers[0]
-            .state
-            .busy
-            .store(false, Ordering::Release);
-        assert!(!workers.distribute(&topic));
         read(0, 2);
         assert!(!workers.distribute(&topic));
         assert!(inboxes.iter().all(|rx| rx.try_recv().is_err()));
@@ -914,7 +914,9 @@ mod tests {
             let mut delivered = 0;
             while let Some((frame, rest)) = Frame::decode(input).unwrap() {
                 input = rest;
-                delivered += 1;
+                let Frame::Put(e) = frame else { panic!() };
+                assert!(e.seq > delivered);
+                delivered = e.seq;
                 assert_eq!(
                     frame,
                     Frame::Put(hermes_core::Entry {

@@ -55,20 +55,22 @@ means success in RAM, with no promise of persistence or subscriber receipt.
 ## Delivery
 
 For each connection, bytes accepted by the socket form an ordered prefix
-of one subscription. Disconnection can truncate a frame. A live stream
-never continues across a missing interval.
+of one subscription. Disconnection can truncate a frame. Sequences increase
+strictly across mutations. Superseded puts can be skipped. Losing a
+required reference or removal key ends delivery.
 
 - A shared image contains the prefix through Ready. Only initialized
   bytes below `used` are eligible for writing. Each socket advances its
   own offset by the successful write count. A subscriber can use its
   continuation only after sending all bytes through Ready. If that
   continuation expires, discard the image and close dependent readers.
-- Live batches can split frames. A writer-side subscriber retains staged
+- Live batches contain whole frames. Socket writes may split them. A writer-side subscriber retains staged
   bytes across short writes. A worker records the cursor after each batch.
 - The writer hands a socket to a worker only when caught up with no saved
   bytes. A worker's FIFO places each handoff between batches. A full
   queue transfers neither socket ownership nor byte progress. The writer
-  advances the worker's position only on a successful batch enqueue.
+  advances past emitted frames only on successful enqueue. Skipping
+  superseded references requires no enqueue.
 - A peer's batch number lies between the oldest retained batch and the
   worker end, inclusive. At the end its offset is zero. A successful
   vectored write consumes exactly that many bytes across successive
@@ -142,8 +144,7 @@ Run `cargo test --workspace --all-targets` with loopback TCP available.
   readiness bits, verify the caller retains accepted state, and cover
   startup bounds, stalled clients and shutdown.
 - [Broker tests](../hermes-broker/tests/flows.rs) enumerate cut points in a
-  three-frame batch and all 53 rotations and 54 buffer sizes of a two-frame
-  history. They check handoff at every byte offset through a delete.
+  three-frame batch and check handoff at every byte offset through a delete.
 - [Worker tests](src/broker/workers.rs) enumerate all 1,024 five-action
   schedules of publish, distribute, pump and reclaim following a single
   inline handoff. They check admission counts after every action and the

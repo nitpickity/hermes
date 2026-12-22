@@ -25,14 +25,13 @@ Reader       A=2   B=3   Ready(3)  →  delete A   B=4
 - **Accepted data stays live** until replacement, deletion or expiry. A
   rejected write changes neither the stored values nor the live stream.
   Running out of space never evicts another key.
-- **`Ready(N)` marks a complete view through sequence N.** The next live
-  mutation must be `N + 1`. A reader can still have newer updates waiting
-  when it receives `Ready`.
-- **Readers never silently skip a gap.** A slow reader can catch
-  up from retained history. If required bytes are lost the broker closes
-  the stream. Reconnect with an empty subscriber to load a snapshot.
+- **`Ready(N)` marks a complete view through sequence N.** Later updates
+  arrive in increasing order. The writer may skip a value already replaced
+  or removed. Readers converge when caught up at the same logical time.
+- **History is bounded.** If the reader loses a required reference or
+  removal key the broker closes the stream. Reconnect with an empty view.
 - **Expiry uses absolute Unix deadlines.** The host advances time even when
-  idle. Expiry sends no message. Readers with different clocks can disagree
+  idle. Expiry takes no new sequence. Readers with different clocks can disagree
   about which values are still live.
 
 Acknowledgements confirm acceptance in RAM. A missing reply leaves the

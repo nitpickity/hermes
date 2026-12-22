@@ -1,32 +1,31 @@
 use crate::log::{Scan, Step};
-use crate::ring::{Cursor, Ring};
-use crate::wire::{Header, Tag, frame_fits};
+use crate::ring::{Change, Ring};
+use crate::wire::frame_fits;
 use crate::{Error, Frame, HEADER, Log, Slot};
 use core::alloc::Allocator;
 
-/// One writer, one encoded byte stream. No subscriber registry.
+/// One writer, latest values and bounded sequence-indexed history.
 pub struct Topic<'a, A: Allocator + Copy> {
     log: Log<'a, A>,
     ring: Ring<'a>,
 }
 
-/// Independent progress through one topic's stream. Resume only on the
-/// originating topic. Copies continue from the same byte independently.
+/// Only valid for the originating topic. Retain staged frames across short writes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Subscription {
-    cursor: Cursor,
+    through: u64,
     phase: Phase,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
-    Scan(Scan),
-    Replay { end: Cursor, through_seq: u64 },
+    Scan(Scan, u64),
+    Replay,
+    ReadyPending,
     Live,
 }
 
 impl Subscription {
-    /// True once [`Topic::read`] has returned the Ready frame.
     pub fn is_ready(&self) -> bool {
         matches!(self.phase, Phase::Live)
     }
@@ -41,8 +40,7 @@ pub enum TopicError {
 }
 
 impl<'a, A: Allocator + Copy> Topic<'a, A> {
-    /// Create an empty topic. History must fit at least one [`HEADER`].
-    /// Size it for the largest frame and the updates readers may fall behind.
+    /// Divide history between eight-byte references and removal keys.
     pub fn new(
         slots: &'a mut [Slot<A>],
         heap: A,
@@ -50,15 +48,27 @@ impl<'a, A: Allocator + Copy> Topic<'a, A> {
         history: &'a mut [u8],
         now: u64,
     ) -> Result<Self, TopicError> {
-        let ring = Ring::new(history)?;
+        let ring = Ring::new(history, 0)?;
         let log = Log::new(slots, heap, max_bytes, now).map_err(TopicError::Storage)?;
         Ok(Self { log, ring })
     }
 
-    /// Start with an existing log and empty history. Return the unchanged log
-    /// if history is shorter than [`HEADER`] or a snapshot frame exceeds isize::MAX.
+    /// Set independent byte budgets for references and removed keys.
+    pub fn with_history(
+        slots: &'a mut [Slot<A>],
+        heap: A,
+        max_bytes: usize,
+        refs: &'a mut [u8],
+        keys: &'a mut [u8],
+        now: u64,
+    ) -> Result<Self, TopicError> {
+        let ring = Ring::with_buffers(refs, keys, 0)?;
+        let log = Log::new(slots, heap, max_bytes, now).map_err(TopicError::Storage)?;
+        Ok(Self { log, ring })
+    }
+
+    /// Preloaded sequences precede all retained changes.
     pub fn from_log(log: Log<'a, A>, history: &'a mut [u8]) -> Result<Self, Log<'a, A>> {
-        // Only scan if the aggregate could exceed the slice limit with a header.
         if !frame_fits(log.live_bytes() as u64)
             && log
                 .iter()
@@ -66,134 +76,157 @@ impl<'a, A: Allocator + Copy> Topic<'a, A> {
         {
             return Err(log);
         }
-        match Ring::new(history) {
+        match Ring::new(history, log.head()) {
             Ok(ring) => Ok(Self { log, ring }),
             Err(_) => Err(log),
         }
     }
 
-    /// Maximum bytes through Ready for a subscription started now.
-    /// Returns None if the bound overflows usize.
-    pub fn ready_bound(&self) -> Option<usize> {
+    /// Staging budget for a shared snapshot. Streaming readers can continue
+    /// beyond this budget. Hosts must abandon a full image without Ready.
+    pub fn snapshot_budget(&self) -> Option<usize> {
         self.log
             .len()
             .checked_add(1)?
             .checked_mul(HEADER)?
             .checked_add(self.log.live_bytes())?
-            .checked_add(self.ring.capacity())
+            .checked_add(self.ring.bytes())
     }
 
-    /// Start a stream of current values, Ready, then consecutive updates.
     pub fn subscribe(&self) -> Subscription {
+        self.scan_after(0)
+    }
+
+    fn scan_after(&self, after: u64) -> Subscription {
         Subscription {
-            cursor: self.ring.end(),
-            phase: Phase::Scan(self.log.scan()),
+            through: self.log.head(),
+            phase: Phase::Scan(self.log.scan(after), after),
         }
     }
 
-    /// Check for work or lag without advancing, including during backpressure.
-    pub fn has_pending(&self, subscription: &Subscription) -> Result<bool, TopicError> {
-        let bytes = self.ring.pending(&subscription.cursor)?;
-        Ok(!subscription.is_ready() || !bytes.is_empty())
-    }
-
-    /// Copy the next stream chunk and advance by the bytes returned.
-    /// Retain unsent bytes across short writes. Chunks may split frames.
-    /// Allow space for the largest frame. On FrameTooLarge retry with more space.
-    ///
-    /// Each call does bounded work. Zero bytes can mean a skipped entry or
-    /// an idle stream. Use [`Self::has_pending`] to decide whether to retry.
-    /// On Lagged discard the partial stream and subscribe again.
-    pub fn read(
-        &self,
-        subscription: &mut Subscription,
-        out: &mut [u8],
-    ) -> Result<usize, TopicError> {
-        let encode = |frame: Frame<'_>, out: &mut [u8]| {
-            frame
-                .encode_into(out)
-                .map_err(|_| TopicError::FrameTooLarge)
-        };
-        if let Phase::Scan(mut scan) = subscription.phase {
-            self.has_pending(subscription)?;
-            let count = match self.log.step(&mut scan) {
-                Step::Entry(entry) => Some(encode(Frame::Put(entry), out)?),
-                Step::Seek => Some(0),
-                Step::Done => None,
-            };
-            if let Some(count) = count {
-                subscription.phase = Phase::Scan(scan);
-                return Ok(count);
+    /// Zero starts a full snapshot. Otherwise the caller must retain its
+    /// applied view from this topic lifetime. Both streams certify the
+    /// caught-up state with Ready before entering live delivery.
+    pub fn resume(&self, after: u64) -> Result<Subscription, TopicError> {
+        if after == 0 {
+            return Ok(self.subscribe());
+        }
+        let head = self.log.head();
+        match self.ring.check(after, head) {
+            Ok(()) => Ok(Subscription {
+                through: after,
+                phase: Phase::Replay,
+            }),
+            // A scan can recover puts beyond retention, but cannot tell a
+            // reader which keys to remove. Never guess across a removal.
+            Err(TopicError::Lagged) if self.ring.can_scan_after(after) => {
+                Ok(self.scan_after(after))
             }
-            // Pin the finish boundary. Later writes follow Ready.
-            subscription.phase = Phase::Replay {
-                end: self.ring.end(),
-                through_seq: self.log.head(),
-            };
+            Err(e) => Err(e),
         }
-        let Phase::Replay { end, through_seq } = subscription.phase else {
-            return self
-                .ring
-                .replay(&mut subscription.cursor, self.ring.end(), out);
-        };
-        let count = self.ring.replay(&mut subscription.cursor, end, out)?;
-        if count != 0 {
-            return Ok(count);
-        }
-        let count = encode(Frame::Ready { head: through_seq }, out)?;
-        subscription.phase = Phase::Live;
+    }
+
+    /// Checks reference retention. A lost removal key is detected by read.
+    pub fn has_pending(&self, sub: &Subscription) -> Result<bool, TopicError> {
+        self.ring.check(sub.through, self.log.head())?;
+        Ok(!sub.is_ready() || sub.through != self.log.head())
+    }
+
+    /// Stage one complete frame. Zero means idle or bounded scan work.
+    /// On insufficient space retry with a larger buffer. On loss start over.
+    pub fn read(&self, sub: &mut Subscription, out: &mut [u8]) -> Result<usize, TopicError> {
+        let mut next = *sub;
+        let count = self.step(&mut next, out)?;
+        *sub = next;
         Ok(count)
     }
 
+    fn step(&self, sub: &mut Subscription, out: &mut [u8]) -> Result<usize, TopicError> {
+        let head = self.log.head();
+        self.ring.check(sub.through, head)?;
+        let encode = |f: Frame<'_>, out: &mut [u8]| {
+            f.encode_into(out).map_err(|_| TopicError::FrameTooLarge)
+        };
+        if let Phase::Scan(scan, after) = &mut sub.phase {
+            // A replacement may expire before the scan reaches it. An
+            // incremental scan cannot leave the replica's older value alive.
+            if *after != 0 && !self.ring.can_scan_after(*after) {
+                return Err(TopicError::Lagged);
+            }
+            match self.log.step(scan) {
+                Step::Entry(e) => return encode(Frame::Put(e), out),
+                Step::Seek => return Ok(0),
+                Step::Done => sub.phase = Phase::Replay,
+            }
+        }
+        // Never freeze a replay head before checking stale references.
+        // Once caught up, pin Ready even if a writer runs before the next call.
+        if sub.phase == Phase::ReadyPending || sub.through == head {
+            if sub.is_ready() {
+                return Ok(0);
+            }
+            sub.phase = Phase::Live;
+            return encode(Frame::Ready { head: sub.through }, out);
+        }
+        // A hot key may leave many consecutive superseded references.
+        // Bound each call and yield without output if all were stale.
+        const MAX_PROBES: u64 = 256;
+        for _ in 0..MAX_PROBES.min(head - sub.through) {
+            sub.through += 1;
+            let seq = sub.through;
+            let n = match self.ring.load(seq) {
+                Change::Removal(pos) => self.ring.encode_delete(pos, seq, out)?,
+                Change::Slot(index) => match self.log.resolve(index, seq) {
+                    Some(entry) => encode(Frame::Put(entry), out)?,
+                    None if seq < head => continue,
+                    // The newest publication cannot have been superseded.
+                    None => return Err(TopicError::InvalidProgress),
+                },
+            };
+            if seq == head && !sub.is_ready() {
+                sub.phase = Phase::ReadyPending;
+            }
+            return Ok(n);
+        }
+        Ok(0)
+    }
+
     pub fn advance(&mut self, now: u64) -> Result<(), Error> {
-        self.log.advance(now)
+        let head = self.log.head();
+        self.log
+            .advance_with(now, |e| self.ring.deleted(head, e.seq, e.key))
     }
 
     pub fn put(&mut self, key: &[u8], value: &[u8], expires_at: u64) -> Result<(), TopicError> {
-        if key.len().saturating_add(value.len()) > self.ring.payload_capacity() {
+        if !self.ring.fits(key)
+            || u32::try_from(value.len()).is_err()
+            || !frame_fits(key.len() as u64 + value.len() as u64)
+        {
             return Err(TopicError::FrameTooLarge);
         }
-        // Even an expired put must fit on the wire before it supersedes a key.
-        let header = Header::prepare(Tag::Put, expires_at, key.len(), value.len())
-            .map_err(|_| TopicError::FrameTooLarge)?;
         let seq = self
             .log
             .put(key, value, expires_at)
             .map_err(TopicError::Storage)?;
-        self.ring.append(&header.with_seq(seq));
-        self.ring.append(key);
-        self.ring.append(value);
+        if expires_at <= self.log.now() {
+            self.ring.deleted(seq, seq, key)
+        } else {
+            self.ring.put(seq, self.log.latest_slot())
+        }
         Ok(())
     }
 
     pub fn delete(&mut self, key: &[u8]) -> Result<(), TopicError> {
-        let header = match Header::prepare(Tag::Delete, 0, key.len(), 0) {
-            Ok(header) if key.len() <= self.ring.payload_capacity() => header,
-            // Only a preloaded key can require a delete larger than history.
-            _ if self.log.get(key).is_none() => return Ok(()),
-            _ => return Err(TopicError::FrameTooLarge),
-        };
+        if !self.ring.fits(key) {
+            return if self.log.get(key).is_none() {
+                Ok(())
+            } else {
+                Err(TopicError::FrameTooLarge)
+            };
+        }
         if let Some(seq) = self.log.delete(key).map_err(TopicError::Storage)? {
-            self.ring.append(&header.with_seq(seq));
-            self.ring.append(key);
+            self.ring.deleted(seq, seq, key);
         }
         Ok(())
-    }
-
-    /// Optional zero-copy access after Ready. Use [`Self::read`] at any time
-    /// instead. The slice may end mid-frame. Empty means caught up.
-    pub fn pending(&self, subscription: &Subscription) -> Result<&[u8], TopicError> {
-        if !subscription.is_ready() {
-            return Err(TopicError::InvalidProgress);
-        }
-        self.ring.pending(&subscription.cursor)
-    }
-
-    /// Consume bytes accepted from [`Self::pending`]. Never call for copied reads.
-    pub fn written(&self, subscription: &mut Subscription, count: usize) -> Result<(), TopicError> {
-        if !subscription.is_ready() {
-            return Err(TopicError::InvalidProgress);
-        }
-        self.ring.written(&mut subscription.cursor, count)
     }
 }

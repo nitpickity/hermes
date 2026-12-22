@@ -70,17 +70,19 @@ fn reconnect_reuses_the_full_budget_and_hides_partial_snapshots() {
 }
 
 #[test]
-fn live_gap_is_terminal() {
+fn live_gaps_are_valid_but_regression_is_terminal() {
     let mut slots = [Slot::EMPTY; 1];
     let mut subscriber = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
     subscriber.apply(Frame::Ready { head: 1 }).unwrap();
+    subscriber.apply(put(3, b"x")).unwrap();
+    assert_eq!(subscriber.head(), Some(3));
     assert_eq!(
-        subscriber.apply(put(3, b"x")),
+        subscriber.apply(put(2, b"x")),
         Err(Error::Protocol(WireError::OutOfOrder))
     );
     assert!(!subscriber.is_live());
     assert_eq!(subscriber.apply(put(2, b"x")), Err(Error::Disconnected));
-    assert!(subscriber.is_empty());
+    assert_eq!(subscriber.get(b"x"), Some(&b"v"[..]));
 }
 
 #[test]
@@ -111,4 +113,54 @@ fn live_sequence_cannot_wrap() {
     assert_eq!(client.head(), Some(u64::MAX));
     assert!(!client.is_live());
     assert!(client.is_empty());
+}
+
+#[test]
+fn expiry_is_monotone_before_ready_and_after_disconnect() {
+    let mut slots = [Slot::EMPTY];
+    let mut client = Subscriber::new(&mut slots, std::alloc::System, 2, 0).unwrap();
+    client.apply(put(1, b"a")).unwrap();
+    client.advance(9).unwrap();
+    assert_eq!(client.advance(8), Err(StorageError::TimeReversed));
+    client.apply(Frame::Ready { head: 1 }).unwrap();
+    assert!(client.is_empty());
+    client
+        .apply(Frame::Put(Entry {
+            seq: 2,
+            key: b"b",
+            value: b"v",
+            expires_at: 12,
+        }))
+        .unwrap();
+    client.disconnect();
+    assert_eq!(client.len(), 1);
+    client.advance(12).unwrap();
+    assert!(client.is_empty());
+    assert_eq!(client.head(), Some(2));
+}
+
+#[test]
+fn replacement_expiring_mid_frame_suppresses_the_old_value() {
+    let mut slots = [Slot::EMPTY];
+    let mut client = Subscriber::new(&mut slots, std::alloc::System, 2, 7).unwrap();
+    client.apply(put(1, b"k")).unwrap(); // valid until second 9
+    client.apply(Frame::Ready { head: 1 }).unwrap();
+    let mut bytes = [0; HEADER + 1 + 128];
+    let n = Frame::Put(Entry {
+        seq: 2,
+        key: b"k",
+        value: &[42; 128],
+        expires_at: 8,
+    })
+    .encode_into(&mut bytes)
+    .unwrap();
+    assert_eq!(Frame::decode(&bytes[..n / 2]), Ok(None));
+    client.advance(8).unwrap();
+    assert_eq!(client.get(b"k"), Some(&b"v"[..]));
+    let (frame, rest) = Frame::decode(&bytes[..n]).unwrap().unwrap();
+    assert!(rest.is_empty());
+    client.apply(frame).unwrap();
+    assert_eq!(client.head(), Some(2));
+    assert_eq!(client.get(b"k"), None);
+    assert!(client.is_live());
 }

@@ -303,7 +303,6 @@ fn command_prefix_is_independent_of_read_boundaries_and_transient_errors() {
     ]
     .concat();
     let live = [
-        wire(put(1, b"a")),
         wire(Frame::Delete { seq: 2, key: b"a" }),
         wire(put(3, b"b")),
     ]
@@ -356,7 +355,13 @@ fn command_prefix_is_independent_of_read_boundaries_and_transient_errors() {
             }
             assert!(!open);
             assert_eq!(publisher.socket.sent, [0, 1, 0, 0, 0], "split {split}");
-            assert_eq!(topic.pending(&stream).unwrap(), live);
+            let mut observed = Vec::new();
+            while topic.has_pending(&stream).unwrap() {
+                let mut out = [0; LIMIT];
+                let n = topic.read(&mut stream, &mut out).unwrap();
+                observed.extend_from_slice(&out[..n]);
+            }
+            assert_eq!(observed, live);
             let mut snapshot = topic.subscribe();
             let mut out = [0; LIMIT];
             let n = topic.read(&mut snapshot, &mut out).unwrap();
@@ -390,6 +395,8 @@ fn failed_ack_write_never_repeats_or_rolls_back_a_command() {
         publisher.socket.write_zero = fault.is_none();
         assert!(!publisher.service(&mut topic, command.len()));
         assert!(publisher.socket.sent.is_empty());
-        assert_eq!(topic.pending(&stream).unwrap(), wire(put(1, b"a")));
+        let mut buf = [0; HEADER + 2];
+        let n = topic.read(&mut stream, &mut buf).unwrap();
+        assert_eq!(&buf[..n], wire(put(1, b"a")));
     }
 }

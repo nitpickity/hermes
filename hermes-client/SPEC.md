@@ -43,7 +43,7 @@ absent Delete still advances the source sequence.
   there in strictly increasing positive sequence order. Gaps are legal.
 - Ready is legal only while building a private map. Its head must be at
   least the last private sequence. Expose the map and head together.
-- Live mutations must have exactly the next sequence. Commit the visible
+- Live mutations must have a strictly greater sequence. Commit the visible
   head only after applying the mutation. At `u64::MAX` no further live
   mutation is legal. Expiry remains possible.
 
@@ -64,17 +64,13 @@ largest intermediate map, including [expiry overlap](../hermes-core/TOPIC.md#exp
 and temporary allocations during growth. A failed update preserves the
 visible map. Dropping the subscriber releases its blocks.
 
-For a conforming source, complete ordered delivery, sufficient capacity
-and aligned logical time, the visible map at Ready and after each accepted
-live mutation equals the source map at that head and time. The argument
-has two parts.
-
-1. The [topic stream](../hermes-core/TOPIC.md#rolling-snapshot) supplies
-   surviving entries and every intervening mutation through Ready. Applying
-   them to an empty map leaves the latest surviving value for each key.
-2. Each subsequent live step applies exactly the next source mutation
-   with the same replacement and expiry rules. Equal time advances remove
-   the same due keys on both sides.
+With ordered delivery, sufficient capacity and aligned logical time,
+the map matches the source at Ready and whenever caught up. The
+[topic stream](../hermes-core/TOPIC.md#rolling-snapshot) supplies surviving
+values and the removals needed to clear stale entries. A superseded put
+can be omitted if its replacement or removal follows. Between these
+points the head records the last applied sequence. The map can still
+contain older values whose replacements are in flight.
 
 A receiver cannot detect a source omitting a survivor before Ready or
 lying about a value. Clock skew may change which keys survive. A head

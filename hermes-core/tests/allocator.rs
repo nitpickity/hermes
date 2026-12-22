@@ -117,10 +117,8 @@ fn failed_replacement_does_not_reach_the_ring() {
     );
     assert!(!topic.has_pending(&sub).unwrap());
     topic.put(b"a", b"ok", 7).unwrap();
-    let (Frame::Put(e), _) = Frame::decode(topic.pending(&sub).unwrap())
-        .unwrap()
-        .unwrap()
-    else {
+    let n = topic.read(&mut sub, &mut buf).unwrap();
+    let (Frame::Put(e), _) = Frame::decode(&buf[..n]).unwrap().unwrap() else {
         panic!()
     };
     assert_eq!((e.value, e.seq), (&b"ok"[..], 2));

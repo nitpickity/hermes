@@ -89,7 +89,7 @@ fn simulate(
     let mut stats = Stats::default();
     let mut session = Session::join(&topic, &model, mode, 2 * LIVE, &mut stats);
     // Pause before Ready. The first batch is live for an image and replay for a scan.
-    session.collect(&topic, &model, ring_bytes, LIVE * PUT_BYTES, &mut stats);
+    session.collect(&topic, &model, LIVE * PUT_BYTES, &mut stats);
     apply(&mut session, &mut view).unwrap();
     assert_eq!(session.applied, None);
     check(&view, &model, model.head(), local);
@@ -102,7 +102,7 @@ fn simulate(
         for _ in 0..batch {
             publish(&mut topic, &mut model, interval);
         }
-        session.collect(&topic, &model, ring_bytes, usize::MAX, &mut stats);
+        session.collect(&topic, &model, usize::MAX, &mut stats);
         assert!(stats.caught_up && stats.overruns == 0);
         if let Err((seq, err)) = apply(&mut session, &mut view) {
             check(&view, &model, seq - 1, local);
@@ -111,7 +111,7 @@ fn simulate(
             drop(view);
             view = Log::new(&mut slots, std::alloc::System, bytes, local).unwrap();
             session = Session::join(&topic, &model, mode, 2 * LIVE, &mut stats);
-            session.collect(&topic, &model, ring_bytes, usize::MAX, &mut stats);
+            session.collect(&topic, &model, usize::MAX, &mut stats);
             apply(&mut session, &mut view).unwrap();
             assert_eq!(session.applied, Some(model.head()));
             check(&view, &model, model.head(), model.now);
@@ -121,7 +121,7 @@ fn simulate(
             topic.delete(&key.to_be_bytes()).unwrap();
             model.changes.push((key, None));
             model.bytes += DELETE_BYTES;
-            session.collect(&topic, &model, ring_bytes, usize::MAX, &mut stats);
+            session.collect(&topic, &model, usize::MAX, &mut stats);
             apply(&mut session, &mut view).unwrap();
             assert_eq!(session.applied, Some(model.head()));
             assert_eq!(stats.overruns, 0);

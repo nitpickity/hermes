@@ -14,7 +14,7 @@ slot storage and history. A failed allocation leaves history unchanged.
 Two readers join after the first write to A. Both get the same snapshot.
 One keeps up. The other stalls while the writer overwrites A three times.
 
-Each put in this example takes 27 bytes. History holds two puts.
+Each put encodes to 27 bytes. History holds two references.
 
 ```rust
 use hermes_core::{Frame, HEADER, Slot, Topic, TopicError};
@@ -22,7 +22,7 @@ use hermes_core::{Frame, HEADER, Slot, Topic, TopicError};
 fn main() -> Result<(), TopicError> {
     let mut slots = [Slot::EMPTY; 1];
     const PUT_BYTES: usize = HEADER + 1 + 1; // header + key + value
-    let mut history = [0; 2 * PUT_BYTES];
+    let mut history = [0; 32];
     let now = 10;
     let deadline = now + 80;
     let mut topic = Topic::new(&mut slots, std::alloc::System, 8, &mut history, now)?;
@@ -55,37 +55,50 @@ fn main() -> Result<(), TopicError> {
 
 ## History and lag
 
-The topic appends one frame for each successful put or deletion of a live
-key, regardless of reader count. Each reader tracks its progress in a
-`Subscription`.
+The log owns each live key and value. The publication links order the
+snapshot scan. Each new sequence uses one eight-byte ring cell. A put
+points to a slot. The reader checks the slot sequence before using it,
+so replacement or slot reuse can never substitute a different value.
+The reader skips superseded puts and continues to the newer change.
 
-```text
-Absolute offset    0         27        54        81        108
-Publications       [ A = 1  ][ A = 2  ][ A = 3  ][ A = 4  ]
-                             ↑         └─ retained here ──┘↑
-                            slow                          fast
-```
+Deletes and already expired puts point to a retained key with a four-byte
+length. When a live value expires, its retained reference becomes a delete
+at the original sequence. This clears an older value even if a reader
+missed the replacement. Expiry consumes no new sequence.
 
-The slow reader still needs A = 2. A = 4 overwrote those bytes. The fast
-reader has consumed all four publications. A fresh snapshot now contains
-only A = 4, followed by `Ready(4)`.
+In the example, sequences 3 and 4 remain. The slow reader stopped at 1.
+Sequence 2 is outside retention, so it must start over. A reader at 2
+can skip the superseded reference at 3 and receive A = 4.
 
-- **Setup.** `Topic::new(slots, heap, max_bytes, history, now)` uses the
-  [log limits](../SPEC.md#capacity-and-failure) for live entries. History must
-  hold at least `HEADER` bytes. To start from an existing log, use
-  `Topic::from_log(log, history)`. If the buffer
-  is too short or a preloaded entry plus its header exceeds `isize::MAX`,
-  `Err(log)` returns the unchanged log.
-- **History capacity.** Allow at least `HEADER + max_key_bytes + max_value_bytes`.
-  For a reader to finish joining, history must retain all unread changes.
-  Key and value lengths must each fit in `u32`, even for expired puts.
-  `Topic` checks both the wire format and history capacity before changing
-  the log.
-- **Partial writes.** A read advances the subscription. Keep the bytes until
-  sent, including across stalls. A chunk can span frames or end inside one.
-  Check `has_pending()` during stalls to detect lag without advancing.
-- **Lag.** If the ring has overwritten unread bytes, stop delivery and
-  start a new subscription with an empty view.
+- **Storage.** `Topic::new` and `Topic::from_log` use eight bytes per
+  complete 16 bytes of history for references and the rest for removal
+  keys. Supply at least 16 bytes. Preloaded sequences precede history.
+  `from_log` returns the unchanged log on invalid capacity or frame size.
+- **Sizing.** `Topic::with_history` accepts separate buffers. Reserve eight
+  bytes per publication during a stall and four bytes plus the key length
+  per removal, including expiry bursts. Every new key must fit the removal
+  buffer. Key and value lengths must each fit in `u32`. Values can exceed
+  history capacity. A failed write leaves state and history unchanged.
+- **Progress.** Keep a staged frame until fully sent. `has_pending()`
+  detects reference overrun. `read()` also detects an overwritten removal
+  key. On `Lagged`, stop using the cursor.
+
+### Resume
+
+`resume(0)` starts a full snapshot. For a nonzero sequence keep an intact
+replica from this same topic instance. Use its last fully applied sequence.
+Discard any partial frame and continue advancing the replica's time.
+
+Within retention, `resume(after)` replays references after that sequence.
+If the ring wrapped, a scan can still send only the newer live entries.
+The topic tracks the greatest sequence removed by deletion or expiry.
+When that sequence is newer than `after`, a scan could miss a removal
+and leave a stale key in the replica. In that case the scan is refused
+or aborted. Preloaded history before the initial head is unknown.
+
+Both paths end catch-up with `Ready(head)`, then continue live. Keep the
+replica private until Ready. Future sequences return `InvalidProgress`.
+On failed catch-up discard the partial replica and start empty at zero.
 
 ## From snapshot to live changes
 
@@ -95,9 +108,8 @@ enough for one maximum frame. Retry `FrameTooLarge` with more space.
 Budget calls as well as bytes per turn. A read can skip an overwritten
 entry and return zero. While `has_pending()` is true, keep polling.
 
-For optional zero-copy writes after `subscription.is_ready()`, borrow a
-slice with `pending()` and call `written()` with the number of bytes accepted
-before the next mutation. Never call `written()` for bytes from `read()`.
+A successful read stages at most one complete frame. A short buffer
+leaves the cursor unchanged.
 
 Keep each `Subscription` with its original `Topic`. Positions carry
 no topic identity. Mixing topics can produce a valid sequence with the
@@ -114,9 +126,10 @@ Put(A, 1) → Ready(1)    →    Put(A, 2) → Put(A, 3) → Put(A, 4)
   single slice on the receiver returns `WireError::TooLarge`.
 - **Validation.** Use `StreamValidator::default()` on the receiver. Check each frame with
   `accept()` before applying it. Start with an empty private map. Apply
-  puts and deletes in increasing sequence order. Gaps are allowed until
-  `Ready(head)`. Then expose the map and require consecutive updates
-  starting at `head + 1`. On an ordering or apply error, discard and restart.
+  puts and deletes in increasing sequence order. Gaps are legal before
+  and after `Ready(head)`. Expose the map at Ready. The live sequence
+  records progress. A skipped value may have its replacement still in
+  flight. On an ordering or apply error, discard and restart.
 - **Visibility.** `Ready` marks the snapshot head. A cached snapshot can
   still have recent changes waiting in history.
 
@@ -124,7 +137,7 @@ Put(A, 1) → Ready(1)    →    Put(A, 2) → Put(A, 3) → Put(A, 4)
 
 The source and each subscriber use their own Unix time in whole seconds.
 Advance local time during snapshot loading, replay, live delivery and idle
-periods. Expiry sends no frame. If `expires_at <= now`, remove any previous
+periods. Expire received values locally. If `expires_at <= now`, remove any previous
 value for the key. Skipping the put could leave a stale value.
 
 A fast subscriber can expire a key early. A slow subscriber can retain it after
@@ -153,11 +166,11 @@ Replay            Delete(A)@3 → Put(B)@4
 Handoff           Ready(4)                 View contains only B@4
 ```
 
-The scan skips versions newer than its initial head. At scan completion,
-the writer captures a second head and stream position. Replay covers every
-mutation between the two heads. The last mutation wins for each changed
-key. Unchanged keys survive the scan or expire. At equal logical time the
-subscriber matches the source at the second head.
+The scan skips versions newer than its initial head. Replay follows the
+references after that head until the reader reaches the current writer
+head. Only then can it fix the Ready sequence. A write after that point
+belongs to live delivery. At equal logical time the reader matches the
+source at Ready and whenever it has caught up.
 
 Each join uses constant state plus the staging buffer. If the next slot
 was freed or reused, the scan walks from the start and skips entries
@@ -174,19 +187,19 @@ The default TCP frame limit is 64 KiB. A preloaded entry can
 exceed the 256 KiB staging budget. In that case the writer makes space
 over several turns, then copies the complete frame in one step.
 
-To share the initial bytes, call `ready_bound()` just before `subscribe()`.
+To share the initial bytes, call `snapshot_budget()` just before `subscribe()`.
 Read until `is_ready()` becomes true. Each reader can then copy the same
 subscription and continue independently after sending the shared prefix.
-The upper bound in bytes is
+The default staging budget in bytes is
 
 ```text
 live key and value bytes + (live keys + 1) × HEADER + history capacity
 ```
 
-The scan can only emit entries live at the start. At the replay boundary
-all required mutations must fit in history. The extra header holds
-`Ready`. A bound that overflows `usize` returns `None`. A streaming sender
-can use a single frame buffer instead.
+The extra header holds Ready. Overflow returns `None`. Replay can encode
+more bytes than the references occupy. If a shared image fills before
+Ready, grow it within the host limit or abandon the join. A streaming
+sender can use a single frame buffer.
 
 ## Try it
 

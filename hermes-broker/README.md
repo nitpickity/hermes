@@ -37,12 +37,12 @@ Serialize mutations and call `topic.advance(unix_seconds)` even when idle.
 
 ### Subscribers
 
-1. Begin a shared `Snapshot` and reserve `topic.ready_bound()` bytes for it.
+1. Begin a shared `Snapshot` and reserve `topic.snapshot_budget()` bytes for it.
    Call `step` with the same growing buffer and a positive work budget until
    ready. Keep the staged prefix intact. A short buffer may need to grow to
-   fit an entire preloaded frame. Keep checking `snapshot.check(&topic)`
+   fit a frame. Abandon the join if the host budget runs out. Keep checking `snapshot.check(&topic)`
    while the image is cached. Discard a lagged image and close its joiners.
-2. Give each `Subscriber` at least `HEADER` bytes of live scratch space.
+2. Give each `Subscriber` space for one maximum live frame.
    Offer the same `snapshot.image(&bytes)` to
    all its joiners. They may read a staged prefix before the build finishes.
 3. Use `has_pending` to decide whether to request write readiness. Send a
@@ -50,8 +50,7 @@ Serialize mutations and call `topic.advance(unix_seconds)` even when idle.
    Ready drains, the subscriber follows the live stream independently.
    Pass `None` for the image when live. The returned bytes borrow no topic
    storage, so a host can publish while a write is in flight.
-4. On `TopicError::Lagged`, close the connection. A new subscription
-   starts with a snapshot. A stream may end inside a frame.
+4. On `TopicError::Lagged`, close the connection. Start again from an empty view. A stream may end inside a frame.
 
 For shared live delivery, `continuation()` gives a cursor after all staged
 bytes drain. A worker can take over at that boundary. Copy live bytes

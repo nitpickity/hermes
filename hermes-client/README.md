@@ -104,8 +104,9 @@ the outcome unknown. Idle publisher connections time out after 60 seconds.
 2. Apply puts and deletes to an empty private map. Sequences increase
    strictly and may have gaps. An expired put removes the previous value.
 3. At `Ready(head)`, expose the map. A cached snapshot may have newer
-   changes waiting in history. Expect consecutive updates from `head + 1`.
-4. Advance local time even when idle. Expiry sends no frame.
+   changes waiting in history. Live sequences also increase strictly
+   and may skip superseded values.
+4. Advance local time even when idle. Expire values locally.
 5. On EOF or a decoding or transport failure, call `disconnect()` if you
    keep the subscriber. Its last view remains readable and may be stale.
    Reconnect with a new subscriber. You can reuse the same slots and allocator.

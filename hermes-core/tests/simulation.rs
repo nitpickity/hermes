@@ -34,7 +34,6 @@ use Mode::*;
 #[derive(Default)]
 struct Model {
     now: u64,
-    check_each_view: bool,
     changes: Vec<(u32, Option<Value>)>,
     bytes: usize,
 }
@@ -75,7 +74,6 @@ struct Session {
     mode: Mode,
     subscription: Subscription,
     replaying: bool,
-    position: usize,
     image: Vec<u8>,
     sent: usize,
     input: Vec<u8>,
@@ -109,7 +107,6 @@ impl Session {
             mode,
             subscription,
             replaying: false,
-            position: model.bytes,
             image,
             sent: 0,
             input: Vec::new(),
@@ -153,18 +150,14 @@ impl Session {
                 }
                 Frame::Delete { seq, key } => {
                     let key = u32::from_be_bytes(key.try_into().unwrap());
-                    assert_eq!(model.changes[seq as usize - 1], (key, None));
+                    let (k, former) = model.changes[seq as usize - 1];
+                    assert_eq!(k, key);
+                    assert!(former.is_none_or(|(_, d)| d <= model.now));
                     self.view.remove(&key);
                     if self.applied.is_some() {
                         self.applied = Some(seq);
                     }
                 }
-            }
-            if let Some(seq) = self.applied
-                && model.check_each_view
-            {
-                // On short traces also compare the full map after every frame.
-                assert_eq!(self.view, model.at(seq), "source sequence {seq}");
             }
             input = rest;
         }
@@ -175,11 +168,10 @@ impl Session {
         &mut self,
         topic: &Topic<'_, std::alloc::System>,
         model: &Model,
-        ring: usize,
         budget: usize,
         stats: &mut Stats,
     ) {
-        self.collect(topic, model, ring, budget, stats);
+        self.collect(topic, model, budget, stats);
         self.receive(model, stats);
         if stats.caught_up {
             assert!(self.input.is_empty());
@@ -193,13 +185,11 @@ impl Session {
         &mut self,
         topic: &Topic<'_, std::alloc::System>,
         model: &Model,
-        ring: usize,
         budget: usize,
         stats: &mut Stats,
     ) {
         // Check retention even while sending the image. Retry from an empty view.
         let lagged = topic.has_pending(&self.subscription) == Err(TopicError::Lagged);
-        assert_eq!(lagged, model.bytes - self.position > ring);
         if lagged {
             stats.overruns += 1;
             *self = Self::join(topic, model, self.mode, self.step_budget, stats);
@@ -215,25 +205,28 @@ impl Session {
                 left -= n;
                 continue;
             }
-            // Charge live reads to the byte budget immediately. Earlier reads
-            // may stage a whole frame and drain it over several turns.
+            // Stage only complete frames. The byte budget applies to delivery.
             let live = self.subscription.is_ready();
-            if !live {
-                if steps == 0 {
-                    break;
-                }
-                steps -= 1;
+            if steps == 0 {
+                break;
             }
-            self.image
-                .resize(if live { left.min(PUT_BYTES) } else { PUT_BYTES }, 0);
-            let n = topic.read(&mut self.subscription, &mut self.image).unwrap();
+            steps -= 1;
+            self.image.resize(PUT_BYTES, 0);
+            let n = match topic.read(&mut self.subscription, &mut self.image) {
+                Ok(n) => n,
+                Err(TopicError::Lagged) => {
+                    stats.overruns += 1;
+                    *self = Self::join(topic, model, self.mode, self.step_budget, stats);
+                    continue;
+                }
+                Err(e) => panic!("{e:?}"),
+            };
             self.image.truncate(n);
             self.sent = 0;
             if live {
                 if n == 0 {
                     break;
                 }
-                self.position += n;
             } else if self.subscription.is_ready() {
                 // Ready itself consumes no retention.
                 assert!(matches!(
@@ -248,29 +241,21 @@ impl Session {
             {
                 stats.scanned += 1;
             } else {
-                // Replay may start mid-chunk. Every replay byte consumes retention.
+                // Replay follows the initial scan.
                 self.replaying = true;
-                self.position += n;
             }
         }
         stats.bytes += budget - left;
         let idle = !topic.has_pending(&self.subscription).unwrap();
-        assert_eq!(
-            idle,
-            self.subscription.is_ready() && self.position == model.bytes
-        );
         stats.caught_up = self.sent == self.image.len() && idle;
     }
 }
 
-fn run(mode: Mode, ring_bytes: usize, trace: &[Action]) -> [Stats; 2] {
+fn run(mode: Mode, references: usize, trace: &[Action]) -> [Stats; 2] {
     let mut slots = [Slot::EMPTY; KEYS];
-    let mut ring = vec![0; ring_bytes];
+    let mut ring = vec![0; 16 * references];
     let mut topic = Topic::new(&mut slots, std::alloc::System, KEYS * 8, &mut ring, 0).unwrap();
-    let mut model = Model {
-        check_each_view: true,
-        ..Model::default()
-    };
+    let mut model = Model::default();
     let mut sessions: [Option<Session>; 2] = [None, None];
     let mut stats = [Stats::default(), Stats::default()];
     for &action in trace {
@@ -316,13 +301,10 @@ fn run(mode: Mode, ring_bytes: usize, trace: &[Action]) -> [Stats; 2] {
                 continue;
             }
             Transfer(i, budget) => {
-                sessions[i].as_mut().unwrap().transfer(
-                    &topic,
-                    &model,
-                    ring_bytes,
-                    budget,
-                    &mut stats[i],
-                );
+                sessions[i]
+                    .as_mut()
+                    .unwrap()
+                    .transfer(&topic, &model, budget, &mut stats[i]);
                 continue;
             }
         }
@@ -340,28 +322,26 @@ fn short_schedules_converge_after_writes_stop() {
         Put(0, 3, 0),
         Put(1, 4, 2),
         Delete(0),
+        Delete(1),
         Advance(2),
         Transfer(0, 1),
         Transfer(0, PUT_BYTES),
     ];
-    for mut id in 0..choices.len().pow(4) {
+    for mut id in 0..choices.len().pow(5) {
         let mut trace = vec![Put(0, 1, 2), Join(0), Transfer(0, HEADER - 1)];
-        for _ in 0..4 {
+        for _ in 0..5 {
             trace.push(choices[id % choices.len()]);
             id /= choices.len();
         }
         trace.push(Transfer(0, 6 * PUT_BYTES));
         for mode in [Image, Incremental] {
-            assert!(
-                run(mode, 2 * PUT_BYTES, &trace)[0].caught_up,
-                "{mode:?} {trace:?}"
-            );
+            assert!(run(mode, 2, &trace)[0].caught_up, "{mode:?} {trace:?}");
         }
     }
 }
 
 #[test]
-fn lag_during_live_frame_and_disconnect_during_snapshot() {
+fn staged_live_frame_survives_overwrite_and_disconnect_during_snapshot() {
     let trace = [
         Join(0),
         Join(1),
@@ -381,33 +361,33 @@ fn lag_during_live_frame_and_disconnect_during_snapshot() {
         Transfer(1, 2 * PUT_BYTES),
     ];
     for mode in [Image, Incremental] {
-        let [fast, slow] = run(mode, PUT_BYTES, &trace);
-        assert_eq!((fast.overruns, slow.overruns), (0, 1));
+        let [fast, slow] = run(mode, 1, &trace);
+        assert_eq!((fast.overruns, slow.overruns), (0, 0));
         assert!(fast.caught_up && slow.caught_up);
     }
 }
 
 #[test]
-fn bootstrap_can_fail_even_at_twice_the_live_rate() {
+fn bootstrap_retries_with_one_reference_then_catches_up() {
     let mut trace = vec![Put(0, 0, 9), Put(1, 0, 9), Put(2, 0, 9), Join(0)];
     for v in 1..=12 {
         trace.extend([Put(0, v, 9), Transfer(0, 2 * PUT_BYTES)]);
     }
     // A retry starts after the triggering write, with the full transfer budget.
-    let [small, _] = run(Image, PUT_BYTES, &trace);
-    let [medium, _] = run(Image, 2 * PUT_BYTES, &trace);
-    let [large, _] = run(Image, 3 * PUT_BYTES, &trace);
-    assert!(!small.caught_up && small.overruns > 1);
-    assert!(medium.caught_up && medium.overruns == 1);
+    let [small, _] = run(Image, 1, &trace);
+    let [medium, _] = run(Image, 2, &trace);
+    let [large, _] = run(Image, 3, &trace);
+    assert!(small.caught_up && small.overruns == 1);
+    assert!(medium.caught_up && medium.overruns == 0);
     assert!(large.caught_up && large.overruns == 0);
-    assert_eq!(large.bytes, HEADER + 15 * PUT_BYTES);
+    assert_eq!(large.bytes, HEADER + 14 * PUT_BYTES);
     // The first hot-key version vanishes before the incremental scan visits it.
     // Two frames of retention now suffice for this particular schedule.
-    let [rolling, _] = run(Incremental, 2 * PUT_BYTES, &trace);
+    let [rolling, _] = run(Incremental, 2, &trace);
     assert!(rolling.caught_up && rolling.overruns == 0, "{rolling:?}");
     assert_eq!(rolling.bytes, large.bytes - PUT_BYTES);
     trace.push(Transfer(0, 6 * PUT_BYTES));
-    assert!(run(Image, PUT_BYTES, &trace)[0].caught_up);
+    assert!(run(Image, 1, &trace)[0].caught_up);
 }
 
 #[test]
@@ -418,19 +398,19 @@ fn reuse_next_slot_then_delete_sent_key_and_write_during_replay() {
         Put(2, 2, 9),
         Join(0),
         Transfer(0, PUT_BYTES),
-        Put(1, 3, 9), // invalidates the next slot and forces a pack
+        Put(1, 3, 9), // invalidates the next slot
         Delete(0),
         Transfer(0, PUT_BYTES), // surviving key 2
         Put(2, 4, 0),           // expired superseding put
-        Transfer(0, 1),         // replay cut at 6, first byte in flight
-        Put(1, 5, 9),           // must follow Ready(6)
+        Transfer(0, 1),         // first byte in flight
+        Put(1, 5, 9),           // extends replay to head 7
         Transfer(0, 6 * PUT_BYTES),
     ];
-    let [stats, _] = run(Incremental, 4 * PUT_BYTES, &trace);
+    let [stats, _] = run(Incremental, 4, &trace);
     assert_eq!(stats.overruns, 0);
-    assert_eq!(stats.last_ready, Some(6));
+    assert_eq!(stats.last_ready, Some(7));
     assert!(stats.caught_up && stats.seeks > 0);
-    assert_eq!(stats.bytes, 5 * PUT_BYTES + DELETE_BYTES + HEADER);
+    assert_eq!(stats.bytes, 4 * PUT_BYTES + 2 * DELETE_BYTES + HEADER);
 }
 
 #[test]
@@ -444,7 +424,7 @@ fn expired_next_slot_is_skipped_without_a_ring_event() {
         Advance(1),
         Transfer(0, 2 * PUT_BYTES),
     ];
-    let [stats, _] = run(Incremental, PUT_BYTES, &trace);
+    let [stats, _] = run(Incremental, 1, &trace);
     assert!(stats.caught_up && stats.seeks > 0);
     assert_eq!(stats.bytes, 2 * PUT_BYTES + HEADER);
 }
@@ -460,7 +440,7 @@ fn overrun_during_replay_discards_partial_input() {
         Put(2, 2, 9), // overwrite the next unread frame
         Transfer(0, 3 * PUT_BYTES),
     ];
-    let [stats, _] = run(Incremental, 2 * PUT_BYTES, &trace);
+    let [stats, _] = run(Incremental, 2, &trace);
     assert!(stats.caught_up);
     assert_eq!(stats.overruns, 1);
     assert_eq!(stats.last_ready, Some(4));
@@ -482,5 +462,5 @@ fn short_buffer_does_not_skip_entries_or_ready() {
         assert!(!join.is_ready());
         assert_eq!(topic.read(&mut join, &mut buf), Ok(len));
     }
-    assert_eq!(topic.pending(&join), Ok(&[][..]));
+    assert_eq!(topic.has_pending(&join), Ok(false));
 }

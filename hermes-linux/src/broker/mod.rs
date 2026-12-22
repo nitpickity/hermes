@@ -11,6 +11,7 @@ pub(super) struct Limits {
     slots: usize,
     arena: usize,
     ring: usize,
+    delete_bytes: usize,
     frame: usize,
     publishers: usize,
     subscribers: usize,
@@ -26,6 +27,7 @@ impl Default for Limits {
             slots: 100_000,
             arena: 64 << 20,
             ring: 16 << 20,
+            delete_bytes: 4 << 20,
             frame: MAX_FRAME,
             publishers: MAX_PUBLISHERS,
             subscribers: MAX_SUBSCRIBERS,
@@ -47,6 +49,7 @@ impl Limits {
             "--slots" => &mut self.slots,
             "--arena" => &mut self.arena,
             "--ring" => &mut self.ring,
+            "--delete-bytes" => &mut self.delete_bytes,
             "--frame" => &mut self.frame,
             "--publishers" => &mut self.publishers,
             "--subscribers" => &mut self.subscribers,
@@ -64,14 +67,15 @@ impl Limits {
             || self.slots > u32::MAX as usize
             || self.frame < HEADER
             || self.frame - HEADER > self.arena
-            || self.frame > self.ring
+            || self.ring < 8
+            || self.frame - HEADER + 4 > self.delete_bytes
             || self.frame > self.receive
             || self.publishers == 0
             || self.subscribers == 0
             || self.budget == 0
         {
             return Err(invalid(
-                "invalid capacity or frame exceeds arena payload, ring or receive capacity",
+                "invalid capacity or frame exceeds arena, removal key or receive capacity",
             ));
         }
         let count = self
@@ -90,6 +94,7 @@ impl Limits {
             (self.slots, size_of::<Slot<&crate::Arena>>()),
             (2, self.arena),
             (2, self.ring),
+            (2, self.delete_bytes),
             (self.slots, HEADER),
             (1, HEADER),
             (count, size_of::<Interest>()),
@@ -117,7 +122,7 @@ pub fn run() -> io::Result<()> {
         if key == "--help" {
             return writeln!(
                 io::stdout(),
-                "hermes-broker [--publish IP:PORT] [--subscribe IP:PORT] [--slots N] [--arena BYTES] [--ring BYTES] [--frame BYTES] [--publishers N] [--subscribers N] [--receive BYTES] [--budget BYTES] [--io-workers N] [--io-queue N]"
+                "hermes-broker [--publish IP:PORT] [--subscribe IP:PORT] [--slots N] [--arena BYTES] [--ring BYTES] [--delete-bytes BYTES] [--frame BYTES] [--publishers N] [--subscribers N] [--receive BYTES] [--budget BYTES] [--io-workers N] [--io-queue N]"
             );
         }
         let value = args
@@ -135,8 +140,16 @@ pub fn run() -> io::Result<()> {
     arena.check_frame(limits.frame - HEADER)?;
     let mut slots = buffer::<Slot<_>>(limits.slots)?;
     let mut ring = buffer(limits.ring)?;
-    let mut topic = Topic::new(&mut slots, &arena, limits.arena, &mut ring, now())
-        .map_err(|_| invalid("invalid topic storage"))?;
+    let mut removed = buffer(limits.delete_bytes)?;
+    let mut topic = Topic::with_history(
+        &mut slots,
+        &arena,
+        limits.arena,
+        &mut ring,
+        &mut removed,
+        now(),
+    )
+    .map_err(|_| invalid("invalid topic storage"))?;
     let incoming = TcpListener::bind(publish)?;
     let outgoing = TcpListener::bind(subscribe)?;
     let running = linux::shutdown_signals()?;
@@ -227,7 +240,7 @@ fn serve_with_poll(
             set.push(item);
         }
         // Keep the poll order stable through dispatch. Serve readers before
-        // new writes can overwrite pending ring bytes. Admit new sockets last.
+        // new writes can overwrite unread references. Admit new sockets last.
         clients.retain_mut(|c| {
             let pending = match c
                 .state
@@ -431,6 +444,7 @@ impl Limits {
             arena: 6,
             frame: HEADER + 2,
             ring: HEADER + 2,
+            delete_bytes: 6,
             publishers: 1,
             subscribers: 2,
             receive: HEADER + 2,
@@ -453,7 +467,8 @@ mod tests {
             ("--io-workers", "3"),
             ("--io-queue", "0"),
             ("--receive", "26"),
-            ("--ring", "26"),
+            ("--ring", "7"),
+            ("--delete-bytes", "5"),
             ("--frame", "24"),
             ("--slots", "0"),
             ("--budget", "0"),
@@ -554,7 +569,7 @@ mod tests {
                 expires_at: u64::MAX,
             });
             let batch = frame.encode(&mut [0; HEADER]).unwrap().concat();
-            // The slow peer stops reading. Each full frame replaces the ring.
+            // The slow peer stops reading. The fast peer must still get each acknowledged update.
             for seq in 1..=256 {
                 writer.write_all(&batch).unwrap();
                 let mut ack = [1];

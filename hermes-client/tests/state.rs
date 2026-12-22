@@ -68,7 +68,7 @@ impl Model {
                 update(pending, frame, self.now)?;
                 *last = seq;
             }
-            (State::Live, _) if self.head.unwrap().checked_add(1) == Some(seq) => {
+            (State::Live, _) if seq > self.head.unwrap() => {
                 update(&mut self.visible, frame, self.now)?;
                 self.head = Some(seq);
             }

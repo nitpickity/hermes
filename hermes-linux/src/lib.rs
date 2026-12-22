@@ -127,7 +127,7 @@ thread_local! {
 
 impl SharedSnapshot {
     fn new(topic: &Topic<'_, impl core::alloc::Allocator + Copy>) -> io::Result<Self> {
-        let limit = topic.ready_bound().ok_or(io::ErrorKind::OutOfMemory)?;
+        let limit = topic.snapshot_budget().ok_or(io::ErrorKind::OutOfMemory)?;
         let mut bytes = Vec::new();
         #[cfg(test)]
         FAIL_RESERVATION.with(|remaining| -> io::Result<()> {

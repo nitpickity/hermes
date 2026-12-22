@@ -12,54 +12,6 @@ fn wire(frame: Frame<'_>) -> Vec<u8> {
     frame.encode(&mut [0; HEADER]).unwrap().concat()
 }
 #[test]
-fn live_chunks_across_every_wrap_preserve_the_byte_stream() {
-    const PUT: usize = HEADER + 2;
-    const BOTH: usize = PUT + HEADER + 1;
-    for rotation in 0..BOTH {
-        let mut slots = [Slot::EMPTY];
-        let mut history = [0; BOTH];
-        let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, 0).unwrap();
-        // The two frame lengths are consecutive, so steps of PUT visit
-        // every byte offset modulo BOTH.
-        for _ in 0..rotation {
-            topic.put(b"k", b"v", 0).unwrap();
-        }
-        let mut start = topic.subscribe();
-        topic.read(&mut start, &mut [0; HEADER]).unwrap();
-        topic.put(b"k", b"v", u64::MAX).unwrap();
-        topic.delete(b"k").unwrap();
-        let seq = rotation as u64 + 1;
-        let expected = [
-            wire(put(seq, b"k")),
-            wire(Frame::Delete {
-                seq: seq + 1,
-                key: b"k",
-            }),
-        ]
-        .concat();
-        for capacity in 0..=BOTH {
-            let mut out = vec![0; capacity];
-            let mut reader = start;
-            if capacity == 0 {
-                assert_eq!(
-                    topic.read(&mut reader, &mut out),
-                    Err(TopicError::FrameTooLarge)
-                );
-                assert!(reader == start);
-                continue;
-            }
-            let mut received = Vec::new();
-            while topic.has_pending(&reader).unwrap() {
-                let n = topic.read(&mut reader, &mut out).unwrap();
-                assert!(n > 0);
-                received.extend_from_slice(&out[..n]);
-            }
-            assert_eq!(received, expected);
-        }
-    }
-}
-
-#[test]
 fn malformed_suffix_and_rejection_keep_the_accepted_prefix_at_every_split() {
     let a = wire(put(0, b"a"));
     let b = wire(put(0, b"b"));
@@ -99,7 +51,9 @@ fn malformed_suffix_and_rejection_keep_the_accepted_prefix_at_every_split() {
         }
         assert_eq!(publisher.received(&mut topic, 0), Err(Error::Closed));
         assert_eq!(replies, [0, 1]);
-        assert_eq!(topic.pending(&cursor).unwrap(), wire(put(1, b"a")));
+        let mut buf = [0; HEADER + 2];
+        let n = topic.read(&mut cursor, &mut buf).unwrap();
+        assert_eq!(&buf[..n], wire(put(1, b"a")));
     }
 }
 
@@ -175,10 +129,7 @@ fn shared_join_short_writes_lag_and_fresh_recovery() {
     topic.put(b"b", b"v", u64::MAX).unwrap();
     // One exact-fit publication still leaves the continuation usable.
     assert_eq!(late.pending(&topic, Some(full)).unwrap(), expected);
-    assert_eq!(
-        early.pending(&topic, None).unwrap(),
-        &wire(put(3, b"b"))[..1]
-    );
+    assert_eq!(early.pending(&topic, None).unwrap(), wire(put(3, b"b")));
     early.written(1).unwrap();
     for _ in 0..2 {
         topic.put(b"b", b"v", u64::MAX).unwrap();

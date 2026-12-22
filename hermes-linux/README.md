@@ -30,17 +30,19 @@ limits. The CLI also offers startup configuration.
 A reader that falls behind its worker can catch up on the same connection.
 The worker hands the socket back to the writer with the unsent suffix of
 its current batch and the position immediately after that batch. The writer
-sends the suffix and continues from the ring. The reader sees consecutive
+sends the suffix and continues from the ring. The reader sees ordered
 updates without repeating the snapshot.
 
 If required bytes have been overwritten, the broker closes the connection.
 The [example watcher](../hermes-client/examples/tcp.rs) reports the failure.
 Each connection starts with a snapshot. Subscribers send no resume request.
 
-Size `--ring` for the encoded changes produced while a reader is behind.
-For example, 100 MiB/s for two seconds needs 200 MiB of history plus room
-for bursts. Catch-up requires the reader to drain faster than new data
-arrives. A larger ring only delays loss under sustained overload.
+Size `--ring` for the number of publications during a stall. At 100,000
+updates per second, two seconds need 1,600,000 reference bytes plus
+room for bursts. Size `--delete-bytes` for removed keys over the same
+period, including expiries. Each costs four bytes plus its length.
+Readers skip superseded puts. Catch-up still requires enough bandwidth
+for the remaining updates.
 
 ## Outbound workers
 
@@ -60,7 +62,7 @@ writer hands it to a worker. Handoffs and live chunks enter the same FIFO,
 so a new socket skips previously queued data. A busy handoff queue leaves
 the socket on the writer until it can transfer at a later boundary.
 
-The writer tracks the first unqueued ring byte for each worker. Workers
+The writer tracks the next unread sequence for each worker. Workers
 ready at the same position share one immutable `Arc<Vec<u8>>` batch.
 A worker catching up from a different position may need a separate copy.
 Each socket holds its own position in the worker's bounded history.
@@ -68,11 +70,11 @@ Each socket holds its own position in the worker's bounded history.
 Each worker accepts one live batch at a time. When at least one peer has
 sent through the batch, the worker can take another. Slower peers can
 catch up with vectored writes across several retained batches. A full
-FIFO or busy worker leaves the next bytes in the ring. While bytes are
+FIFO or busy worker leaves the cursor in place. While bytes are
 waiting, the writer polls for at most 1 ms so it retries even if no more
 publications arrive. The writer never waits for an outbound send.
 
-If a worker’s unqueued bytes have already been overwritten in the ring,
+If a worker’s required history is lost,
 the worker closes its group. Other groups and publisher acknowledgements
 remain independent.
 
@@ -84,7 +86,7 @@ Each thread visits its connections once per turn, so scanning costs grow with
 connection count, including idle connections. Sockets request write readiness
 only while bytes are pending. A turn performs the following work.
 
-1. Advance expiry and send pending subscriber data before reusing ring space.
+1. Advance expiry and send pending subscriber data before reusing references.
 2. Flush pending publisher replies or read one batch per ready publisher.
    Apply complete frames in order and retain any unfinished frame.
 3. Queue live batches and run the inline worker if present.
@@ -118,7 +120,8 @@ All sizes below are decimal byte counts. Connection and slot limits are counts.
 | `--io-queue` | 64 | FIFO capacity in messages and history capacity in chunks per worker |
 | `--slots` | 100000 | Maximum live keys |
 | `--arena` | 67108864 | Upper bound in bytes for the payload arena |
-| `--ring` | 16777216 | Encoded live history |
+| `--ring` | 16777216 | Eight-byte references |
+| `--delete-bytes` | 4194304 | Rolling storage for removal keys |
 | `--frame` | 65536 | Largest publication including the 25-byte header |
 | `--publishers` | 32 | Concurrent publishing sockets |
 | `--subscribers` | 512 | Concurrent subscribing sockets |
@@ -134,10 +137,12 @@ of a maximum payload before binding sockets. Startup fails if either the
 arena or that allocation cannot be created. Budget the slot table (80 bytes
 per slot here on x86-64) and external jemalloc metadata separately.
 
-The largest frame must fit the ring and receive buffer. Its payload must
+The largest frame must fit the receive buffer. The removal buffer must
+hold the largest possible key plus four bytes. Its payload must
 fit the arena. Each publisher also reserves one reply byte per minimum
 frame in its receive buffer. A shared join snapshot can reserve up to
-`live_bytes + (live_keys + 1) × 25 + ring_capacity` bytes at scan start.
+`live_bytes + (live_keys + 1) × 25 + ring + delete_bytes` bytes at scan start.
+If replay exceeds this budget, the broker closes the affected joins.
 Budget separately for connection metadata and kernel buffers.
 
 A writer-side reader uses a frame-sized buffer. A reader returning from
@@ -145,7 +150,7 @@ a worker can instead need up to one chunk for its unsent suffix.
 
 The shared pool reserves space for
 `1 + workers × (queue + 1)` chunks at startup. Each holds up to
-`min(ring, max(frame, budget))` bytes. This covers disjoint histories,
+`max(frame, budget)` bytes. This covers disjoint histories,
 one outstanding data batch per worker and one writable buffer even when
 a worker stalls. Four workers at the defaults reserve about 33 MiB for
 payloads in addition to the ring. Buffers can be reused only when the

@@ -1,168 +1,175 @@
+use crate::wire::{Header, Tag};
 use crate::{HEADER, TopicError};
 
-/// One bounded byte stream. Offsets are absolute, only buffer indices wrap.
-pub(crate) struct Ring<'a> {
-    bytes: &'a mut [u8],
-    end: Cursor,
+// A publication's sequence determines its cell. Live cells hold slot
+// indices. Larger numbers point into the circular removal-key storage.
+const FIRST_KEY: u64 = 1 << 32;
+
+pub(crate) enum Change {
+    Slot(u32),
+    Removal(u64),
 }
 
-/// A byte position valid only within the originating topic.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Cursor {
-    offset: u128,
+pub(crate) struct Ring<'a> {
+    cells: &'a mut [[u8; 8]],
+    keys: &'a mut [u8],
+    end: u64,
+    // No sequence at or below this boundary has a readable cell.
+    floor: u64,
+    // Above this sequence every change is represented by a surviving
+    // value or a later replacement. Preloaded history is unknown.
+    last_removal: u64,
 }
 
 impl<'a> Ring<'a> {
-    /// Reserve storage for whole frames. At least [`HEADER`] bytes are required.
-    pub(crate) fn new(bytes: &'a mut [u8]) -> Result<Self, TopicError> {
-        if bytes.len() < HEADER {
+    pub(crate) fn new(bytes: &'a mut [u8], head: u64) -> Result<Self, TopicError> {
+        let (cells, keys) = bytes.split_at_mut(bytes.len() / 16 * 8);
+        Self::with_buffers(cells, keys, head)
+    }
+
+    pub(crate) fn with_buffers(
+        cells: &'a mut [u8],
+        keys: &'a mut [u8],
+        head: u64,
+    ) -> Result<Self, TopicError> {
+        let (cells, _) = cells.as_chunks_mut::<8>();
+        if cells.is_empty() || keys.len() < 4 {
             return Err(TopicError::FrameTooLarge);
         }
         Ok(Self {
-            bytes,
-            end: Cursor { offset: 0 },
+            cells,
+            keys,
+            end: FIRST_KEY,
+            floor: head,
+            last_removal: head,
         })
     }
 
-    pub(crate) fn capacity(&self) -> usize {
-        self.bytes.len()
+    fn capacity(&self) -> u64 {
+        self.cells.len() as u64
     }
 
-    pub(crate) fn payload_capacity(&self) -> usize {
-        self.bytes.len() - HEADER
+    pub(crate) fn bytes(&self) -> usize {
+        self.cells.len() * 8 + self.keys.len()
     }
 
-    pub(crate) fn end(&self) -> Cursor {
-        self.end
+    pub(crate) fn fits(&self, key: &[u8]) -> bool {
+        key.len() <= self.keys.len() - 4 && u32::try_from(key.len()).is_ok()
     }
 
-    fn index(&self, cursor: Cursor) -> usize {
-        (cursor.offset % self.bytes.len() as u128) as usize
-    }
-
-    /// Topic checks the whole frame fits before committing the mutation.
-    /// At most u64::MAX mutations, each shorter than 2^34 bytes.
-    pub(crate) fn append(&mut self, part: &[u8]) {
-        let start = self.index(self.end);
-        let before_wrap = part.len().min(self.bytes.len() - start);
-        self.bytes[start..start + before_wrap].copy_from_slice(&part[..before_wrap]);
-        self.bytes[..part.len() - before_wrap].copy_from_slice(&part[before_wrap..]);
-        self.end.offset += part.len() as u128;
-    }
-
-    pub(crate) fn pending(&self, cursor: &Cursor) -> Result<&[u8], TopicError> {
-        let unread = self
-            .end
-            .offset
-            .checked_sub(cursor.offset)
-            .ok_or(TopicError::InvalidProgress)?;
-        if unread > self.bytes.len() as u128 {
+    pub(crate) fn check(&self, after: u64, head: u64) -> Result<(), TopicError> {
+        let distance = head.checked_sub(after).ok_or(TopicError::InvalidProgress)?;
+        if after < self.floor || distance > self.capacity() {
             return Err(TopicError::Lagged);
         }
-        let start = self.index(*cursor);
-        let count = (unread as usize).min(self.bytes.len() - start);
-        Ok(&self.bytes[start..start + count])
-    }
-
-    pub(crate) fn written(&self, cursor: &mut Cursor, count: usize) -> Result<(), TopicError> {
-        if count > self.pending(cursor)?.len() {
-            return Err(TopicError::InvalidProgress);
-        }
-        cursor.offset += count as u128;
         Ok(())
     }
 
-    /// Copy at most one contiguous chunk. Zero means the captured end was reached.
-    pub(crate) fn replay(
+    pub(crate) fn can_scan_after(&self, after: u64) -> bool {
+        after >= self.last_removal
+    }
+
+    fn index(&self, seq: u64) -> usize {
+        (seq % self.capacity()) as usize
+    }
+
+    pub(crate) fn put(&mut self, seq: u64, slot: u32) {
+        self.store(seq, u64::from(slot));
+    }
+
+    fn store(&mut self, seq: u64, value: u64) {
+        // index selects one complete eight-byte cell, ignoring trailing bytes.
+        let i = self.index(seq);
+        self.cells[i] = value.to_le_bytes();
+    }
+
+    // After check(), each sequence in (after, head] has a written cell.
+    pub(crate) fn load(&self, seq: u64) -> Change {
+        let value = u64::from_le_bytes(self.cells[self.index(seq)]);
+        match u32::try_from(value) {
+            Ok(slot) => Change::Slot(slot),
+            Err(_) => Change::Removal(value),
+        }
+    }
+
+    // Admission bounds each record to one lap. Its length prefix and
+    // key may each straddle the end, so both append and copy split once.
+    fn append(&mut self, bytes: &[u8]) {
+        let start = (self.end % self.keys.len() as u64) as usize;
+        let n = bytes.len().min(self.keys.len() - start);
+        self.keys[start..start + n].copy_from_slice(&bytes[..n]);
+        self.keys[..bytes.len() - n].copy_from_slice(&bytes[n..]);
+        self.end += bytes.len() as u64;
+    }
+
+    // A missed replacement that expires must still suppress its predecessor.
+    // Replace its reference at the original sequence. Never touch a reused cell.
+    pub(crate) fn deleted(&mut self, head: u64, seq: u64, key: &[u8]) {
+        // Expiry matters even when the expired reference has wrapped.
+        self.last_removal = self.last_removal.max(seq);
+        if seq <= self.floor || head - seq >= self.capacity() {
+            return;
+        }
+        // All post-construction keys fit by admission. Preloaded entries
+        // never have a cell and are excluded by floor.
+        let n = 4 + key.len() as u64;
+        if self.end.checked_add(n).is_none() {
+            // Never alias an old key address, even after 2^64 bytes.
+            self.floor = head;
+            self.end = FIRST_KEY;
+            return;
+        }
+        self.store(seq, self.end);
+        self.append(&(key.len() as u32).to_le_bytes());
+        self.append(key);
+    }
+
+    fn copy(&self, pos: u64, out: &mut [u8]) {
+        let start = (pos % self.keys.len() as u64) as usize;
+        let n = out.len().min(self.keys.len() - start);
+        let (a, b) = out.split_at_mut(n);
+        a.copy_from_slice(&self.keys[start..start + n]);
+        b.copy_from_slice(&self.keys[..b.len()]);
+    }
+
+    pub(crate) fn encode_delete(
         &self,
-        cursor: &mut Cursor,
-        end: Cursor,
+        pos: u64,
+        seq: u64,
         out: &mut [u8],
     ) -> Result<usize, TopicError> {
-        let pending = self.pending(cursor)?;
-        if *cursor == end {
-            return Ok(0);
+        // Positions are absolute. If the prefix is retained so is its key.
+        if pos < self.end.saturating_sub(self.keys.len() as u64) {
+            return Err(TopicError::Lagged);
         }
-        if end.offset < cursor.offset || end.offset > self.end.offset {
-            return Err(TopicError::InvalidProgress);
-        }
-        // The entire unread distance fits in the ring, so this prefix fits usize.
-        let remaining = (end.offset - cursor.offset) as usize;
-        let count = pending.len().min(out.len()).min(remaining);
-        if count == 0 {
-            return Err(TopicError::FrameTooLarge);
-        }
-        out[..count].copy_from_slice(&pending[..count]);
-        cursor.offset += count as u128;
-        Ok(count)
+        let mut size = [0; 4];
+        self.copy(pos, &mut size);
+        let len = u32::from_le_bytes(size) as usize;
+        let n = HEADER.checked_add(len).ok_or(TopicError::FrameTooLarge)?;
+        let frame = out.get_mut(..n).ok_or(TopicError::FrameTooLarge)?;
+        let header =
+            Header::prepare(Tag::Delete, 0, len, 0).map_err(|_| TopicError::FrameTooLarge)?;
+        frame[..HEADER].copy_from_slice(&header.with_seq(seq));
+        self.copy(pos + 4, &mut frame[HEADER..]);
+        Ok(n)
     }
 }
 
 #[test]
-fn reject_a_ring_shorter_than_one_header() {
-    let mut bytes = [0; HEADER - 1];
-    assert!(matches!(
-        Ring::new(&mut bytes),
-        Err(TopicError::FrameTooLarge)
-    ));
-}
-
-#[test]
-fn invalid_replay_bounds_leave_the_reader_in_place() {
-    let mut bytes = [0; HEADER];
-    let mut ring = Ring::new(&mut bytes).unwrap();
-    let start = ring.end();
-    ring.append(b"ab");
-    let mut cursor = start;
-    ring.written(&mut cursor, 1).unwrap();
-    let future = Cursor { offset: u128::MAX };
-    assert_eq!(ring.pending(&future), Err(TopicError::InvalidProgress));
-    for end in [start, future] {
-        assert_eq!(
-            ring.replay(&mut cursor, end, &mut [0]),
-            Err(TopicError::InvalidProgress)
-        );
-        assert_eq!(ring.pending(&cursor), Ok(&b"b"[..]));
-    }
-}
-
-#[test]
-fn exact_fit_wraps_and_one_more_byte_loses_only_the_stalled_reader() {
-    let mut bytes = [0; HEADER];
-    let mut ring = Ring::new(&mut bytes).unwrap();
-    ring.append(&[0; HEADER - 1]);
-    let stalled = ring.end();
-    let mut cursor = stalled;
-    ring.append(&[1; HEADER]);
-    assert_eq!(ring.pending(&cursor), Ok(&[1][..]));
-    assert_eq!(
-        ring.written(&mut cursor, 2),
-        Err(TopicError::InvalidProgress)
-    );
-    assert!(cursor == stalled);
-    ring.written(&mut cursor, 1).unwrap();
-    ring.append(&[2]);
-    assert_eq!(ring.pending(&stalled), Err(TopicError::Lagged));
-    let mut expected = [1; HEADER];
-    expected[HEADER - 1] = 2;
-    assert_eq!(ring.pending(&cursor), Ok(&expected[..]));
-    ring.written(&mut cursor, HEADER - 1).unwrap();
-    assert_eq!(ring.pending(&cursor), Ok(&[2][..]));
-}
-
-#[test]
-fn replay_stops_at_the_saved_end_across_wrap() {
-    let mut bytes = [0; HEADER];
-    let mut ring = Ring::new(&mut bytes).unwrap();
-    ring.append(&[0; HEADER - 1]);
-    let mut cursor = ring.end();
-    ring.append(b"abc");
-    let end = ring.end();
-    ring.append(b"live");
-    let mut out = [0; HEADER];
-    assert_eq!(ring.replay(&mut cursor, end, &mut out), Ok(1));
-    assert_eq!(ring.replay(&mut cursor, end, &mut out[1..]), Ok(2));
-    assert_eq!(&out[..3], b"abc");
-    assert_eq!(ring.replay(&mut cursor, end, &mut out), Ok(0));
-    assert_eq!(ring.pending(&cursor), Ok(&b"live"[..]));
+fn absolute_key_positions_never_alias_after_overflow() {
+    let mut bytes = [0; 32];
+    let mut ring = Ring::new(&mut bytes, 0).unwrap();
+    ring.end = u64::MAX - 5;
+    ring.deleted(1, 1, b"x");
+    assert_eq!(ring.end, u64::MAX);
+    ring.deleted(2, 2, b"y");
+    assert_eq!(ring.check(1, 2), Err(TopicError::Lagged));
+    ring.deleted(3, 3, b"z");
+    assert_eq!(ring.check(2, 3), Ok(()));
+    let Change::Removal(pos) = ring.load(3) else {
+        panic!()
+    };
+    let mut frame = [0; HEADER + 1];
+    assert_eq!(ring.encode_delete(pos, 3, &mut frame), Ok(frame.len()));
+    assert_eq!(frame[HEADER], b'z');
 }

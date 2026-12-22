@@ -195,10 +195,10 @@ impl<'a, A: Allocator + Copy> Log<'a, A> {
 
     /// Unlike iter(), this does not pin the log. A subsequent write can
     /// remove an unvisited entry. Only resume on the originating log.
-    pub(crate) fn scan(&self) -> Scan {
+    pub(crate) fn scan(&self, after: u64) -> Scan {
         Scan {
             through_seq: self.head_seq,
-            emitted_seq: 0,
+            emitted_seq: after,
             next_slot: self.first_slot,
         }
     }
@@ -369,7 +369,25 @@ impl<'a, A: Allocator + Copy> Log<'a, A> {
         Ok(Some(self.head_seq))
     }
 
+    pub(crate) fn latest_slot(&self) -> u32 {
+        self.last_slot
+    }
+
+    // A replacement or reuse changes the sequence. A free slot has sequence zero.
+    pub(crate) fn resolve(&self, index: u32, seq: u64) -> Option<Entry<'_>> {
+        let slot = self.slots.get(index as usize)?;
+        (slot.seq == seq).then(|| slot.entry())
+    }
+
     pub fn advance(&mut self, now: u64) -> Result<(), Error> {
+        self.advance_with(now, |_| {})
+    }
+
+    pub(crate) fn advance_with(
+        &mut self,
+        now: u64,
+        mut expired: impl FnMut(Entry<'_>),
+    ) -> Result<(), Error> {
         if now < self.now {
             return Err(TimeReversed);
         }
@@ -386,6 +404,7 @@ impl<'a, A: Allocator + Copy> Log<'a, A> {
             let slot = &self.slots[index as usize];
             let next = slot.order.next;
             if slot.expires_at <= now {
+                expired(slot.entry());
                 self.discard(index);
             } else {
                 self.next_expiry = self.next_expiry.min(slot.expires_at);

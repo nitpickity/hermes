@@ -184,13 +184,21 @@ pub struct StreamValidator {
 }
 
 impl StreamValidator {
+    /// Validate a catch-up stream against the replica's last applied sequence.
+    pub fn after(last_seq: u64) -> Self {
+        Self {
+            last_seq,
+            live: false,
+        }
+    }
+
     /// The latest source sequence after Ready.
     pub fn live_head(&self) -> Option<u64> {
         self.live.then_some(self.last_seq)
     }
 
-    /// Apply puts and deletes privately until Ready. Gaps are allowed
-    /// during the join. After Ready each sequence must be consecutive.
+    /// Apply privately until Ready. Sequences increase strictly. Superseded
+    /// publications can be skipped during both snapshot and live delivery.
     pub fn accept(&mut self, frame: Frame<'_>) -> Result<(), WireError> {
         let seq = match frame {
             Frame::Ready { head } if !self.live && head >= self.last_seq => {
@@ -202,7 +210,7 @@ impl StreamValidator {
             Frame::Put(entry) => entry.seq,
             Frame::Delete { seq, .. } => seq,
         };
-        if seq <= self.last_seq || (self.live && seq - self.last_seq != 1) {
+        if seq <= self.last_seq {
             return Err(WireError::OutOfOrder);
         }
         self.last_seq = seq;
@@ -265,7 +273,7 @@ fn wire_length_limits() {
 }
 
 #[test]
-fn validator_rejects_gaps_and_never_wraps() {
+fn validator_accepts_gaps_and_never_wraps() {
     let mut validator = StreamValidator::default();
     let delete = |seq| Frame::Delete { seq, key: b"k" };
     validator.accept(delete(2)).unwrap();
@@ -282,11 +290,6 @@ fn validator_rejects_gaps_and_never_wraps() {
         validator.accept(Frame::Ready { head: u64::MAX }),
         Err(WireError::OutOfOrder)
     );
-    assert_eq!(
-        validator.accept(delete(u64::MAX)),
-        Err(WireError::OutOfOrder)
-    );
-    validator.accept(delete(u64::MAX - 1)).unwrap();
     validator.accept(delete(u64::MAX)).unwrap();
     for seq in [0, 1, u64::MAX] {
         assert_eq!(validator.accept(delete(seq)), Err(WireError::OutOfOrder));
@@ -340,7 +343,7 @@ fn fragmented_snapshot_then_live_delete() {
         used += topic.read(&mut join, &mut wire[used..]).unwrap();
     }
     topic.delete(b"k").unwrap();
-    wire[used..].copy_from_slice(topic.pending(&join).unwrap());
+    assert_eq!(topic.read(&mut join, &mut wire[used..]), Ok(HEADER + 1));
     let mut validator = StreamValidator::default();
     let mut input = &wire[..];
     for expected in [
@@ -363,7 +366,7 @@ fn fragmented_snapshot_then_live_delete() {
     }
     assert!(input.is_empty());
     assert_eq!(
-        validator.accept(Frame::Delete { seq: 6, key: b"x" }),
+        validator.accept(Frame::Delete { seq: 4, key: b"x" }),
         Err(WireError::OutOfOrder)
     );
     wire[0] = 3;
