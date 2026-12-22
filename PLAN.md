@@ -45,11 +45,43 @@ cargo test -p hermes-broker --test flows
 cargo test -p hermes-linux --lib
 ```
 
+## TODO — core benchmarks and memory safety
+
+- [ ] Measure writer pauses as live key count grows. Compare a single
+  deadline coming due with a burst of simultaneous expirations.
+- [ ] Benchmark lookup, replacement and deletion with evenly distributed
+  keys and with many keys in the same hash bucket.
+- [ ] Measure snapshot completion time and slots visited when writes
+  repeatedly replace or delete the next entry in the scan. Compare with
+  an idle writer at the same live key count.
+- [ ] Run the core allocator tests under Miri. Check block reuse, failed
+  growth, initialized byte ranges and deallocation on replacement,
+  expiry and drop.
+
 ## Optional persistence
 
 The broker acknowledges changes in RAM. It starts empty on restart.
 The host can record snapshots, ordered mutations and absolute expiry
 deadlines. Durable commit would require a separate acknowledgement.
+
+## TODO — graceful handover to consumers
+
+- [ ] Let trusted consumers opt in to keeping and exporting a consistent
+  snapshot across disconnects, including absolute expiry deadlines.
+- [ ] On SIGTERM, stop admitting writes, finish admitted commands and
+  freeze the final sequence. Keep delivery running. Send
+  `Sealed(generation, head)` in order after each donor catches up.
+- [ ] Wait for a configurable number of distinct donors to confirm they
+  applied the final state and retained the seal. Bound the wait and
+  report an incomplete handover if the deadline expires.
+- [ ] Before reopening writes, restore from a surviving donor sealed for
+  the expected generation. Validate the complete snapshot before serving.
+  Treat unsealed recovery as best effort. Never silently start empty.
+- [ ] Test a rolling restart with a surviving sealed donor, expiry during
+  downtime, stale generations, donor loss mid-transfer and drain timeout.
+
+Publisher acknowledgements remain RAM-only. Exact recovery requires at
+least one consumer to retain the final state through the restart.
 
 ## Formal verification
 
