@@ -189,3 +189,5 @@ fn resume_hides_the_retained_map_and_validates_the_requested_sequence() {
     assert!(view.resume().is_err());
     assert_eq!(view.len(), 0);
 }
+
+mod recovery;
