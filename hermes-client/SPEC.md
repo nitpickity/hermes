@@ -17,24 +17,20 @@ nothing about readiness.
 | State | Visible map | Allowed frames |
 |---|---|---|
 | Loading | Empty | Put, Delete, Ready |
-| Live | Last complete view with subsequent updates | Put, Delete, Resync |
-| Resyncing | Previous complete view with local expiry | Put, Delete, Ready |
+| Live | Last complete view with subsequent updates | Put, Delete |
 | Disconnected | Last visible map with local expiry | None |
 
-`is_live()` is true only in Live. The four states describe the contract.
-The implementation derives them from the session, validator and visible head.
+`is_live()` is true only in Live.
 
 ### Time
 
 `new(slots, heap, max_bytes, now)` starts in Loading at the supplied Unix second.
 Only `advance(now)` changes time. It works in every state, including while
 idle or disconnected. Equal time succeeds. Earlier time returns
-`TimeReversed` without changing either map, the head or the session.
+`TimeReversed` without changing the map, the head or the session.
 
 An entry survives exactly while `now < expires_at`. Advance expires due
-entries in the visible and any pending map without consuming a sequence.
-A pending map starts at the visible time and advances with it, so a valid
-advance of the visible map is also valid for the pending map.
+entries without consuming a sequence.
 
 ### Frame application
 
@@ -43,17 +39,13 @@ a mutation. A Put replaces its key, even when its value is empty. An
 already expired Put removes the key. Delete leaves the key absent. An
 absent Delete still advances the source sequence.
 
-- Loading and Resyncing start with an empty private map. Apply mutations
+- Loading starts with an empty private map. Apply mutations
   there in strictly increasing positive sequence order. Gaps are legal.
 - Ready is legal only while building a private map. Its head must be at
-  least the last private sequence and the previous visible head, if any.
-  Publish the entire map and head together and enter Live. Keys missing
-  from the replacement disappear.
+  least the last private sequence. Expose the map and head together.
 - Live mutations must have exactly the next sequence. Commit the visible
   head only after applying the mutation. At `u64::MAX` no further live
-  mutation is legal. Expiry and Resync remain possible.
-- Resync is legal only in Live. Start rebuilding privately. The previous
-  visible head is the minimum acceptable Ready head, even if all keys expire.
+  mutation is legal. Expiry remains possible.
 
 An invalid transition or sequence returns `Protocol(OutOfOrder)`. Storage
 failures return `Storage(error)`. Either error disconnects the session.
@@ -67,17 +59,15 @@ be stale. Reconnect with a new subscriber, which may reuse the slots and allocat
 
 ### Capacity and correctness
 
-Slot count and live byte limit split in half, rounded down for the
-initial staging view. The halves exchange roles at each Ready. Budget
-each for the largest intermediate map, including [expiry overlap](../hermes-core/TOPIC.md#expiry-and-subscriber-capacity).
-The views share one allocator. Allow enough space for both maps and
-replacement allocations. A failed update preserves the visible map.
-Ready releases the superseded blocks, and disconnection releases staging.
+One map uses the entire slot and live byte budget. Size it for the
+largest intermediate map, including [expiry overlap](../hermes-core/TOPIC.md#expiry-and-subscriber-capacity)
+and temporary allocations during growth. A failed update preserves the
+visible map. Dropping the subscriber releases its blocks.
 
 For a conforming source, complete ordered delivery, sufficient capacity
 and aligned logical time, the visible map at Ready and after each accepted
 live mutation equals the source map at that head and time. The argument
-has three parts.
+has two parts.
 
 1. The [topic stream](../hermes-core/TOPIC.md#rolling-snapshot) supplies
    surviving entries and every intervening mutation through Ready. Applying
@@ -85,8 +75,6 @@ has three parts.
 2. Each subsequent live step applies exactly the next source mutation
    with the same replacement and expiry rules. Equal time advances remove
    the same due keys on both sides.
-3. Resync repeats the first step privately. Only a validated Ready can
-   replace the visible map. Errors remove the path to that swap.
 
 A receiver cannot detect a source omitting a survivor before Ready or
 lying about a value. Clock skew may change which keys survive. A head
@@ -113,7 +101,7 @@ rejection or safely retrying. Acceptance covers RAM only.
 Run `cargo test -p hermes-client`. The [reference model](tests/state.rs)
 uses ordered maps and its own transition rules. It checks every prefix of
 all 161,051 five-action traces over 11 actions with one slot and two bytes
-per view. It compares results, liveness, head, size and every possible key
+of payload. It compares results, liveness, head, size and every possible key
 in that alphabet. A second test compares actual Topic bytes decoded into
 a Subscriber against a source map over 32 rounds. [Boundary tests](src/tests.rs)
 cover sequence exhaustion, clock reversal, capacity and reply failures.

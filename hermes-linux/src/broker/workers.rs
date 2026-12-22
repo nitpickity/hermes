@@ -13,8 +13,8 @@ const MAX_SLICES: usize = 32;
 
 type Batch = Arc<Vec<u8>>;
 enum Message {
-    Join(TcpStream, Option<Instant>),
-    Data(Batch),
+    Join(TcpStream),
+    Data(Batch, Subscription),
 }
 
 #[derive(Default)]
@@ -157,10 +157,7 @@ impl Workers {
                     continue;
                 }
                 worker.state.active.fetch_add(1, Ordering::AcqRel);
-                match worker
-                    .send
-                    .try_send(Message::Join(client.socket, client.last_recovery))
-                {
+                match worker.send.try_send(Message::Join(client.socket)) {
                     Ok(()) => {
                         worker.cursor = Some(reader);
                         continue 'handoff;
@@ -170,7 +167,7 @@ impl Workers {
                         let msg = match e {
                             mpsc::TrySendError::Full(m) | mpsc::TrySendError::Disconnected(m) => m,
                         };
-                        if let Message::Join(socket, _) = msg {
+                        if let Message::Join(socket) = msg {
                             client.socket = socket
                         } else {
                             return;
@@ -230,7 +227,7 @@ impl Workers {
                     continue;
                 }
                 worker.state.busy.store(true, Ordering::Release);
-                match worker.send.try_send(Message::Data(batch.clone())) {
+                match worker.send.try_send(Message::Data(batch.clone(), end)) {
                     Ok(()) => worker.cursor = Some(end),
                     Err(mpsc::TrySendError::Full(_)) => {
                         worker.state.busy.store(false, Ordering::Release)
@@ -260,15 +257,17 @@ fn stage<'a>(
 ) -> Option<&'a Batch> {
     let batch = pool.iter_mut().find(|b| Arc::strong_count(b) == 1)?;
     let buf = Arc::get_mut(batch)?;
-    // A small publication should not zero an entire budget-sized buffer.
-    // The unread history consists of at most two contiguous slices.
-    let mut probe = *reader;
-    let first = topic.pending(&probe).ok()?.len();
-    topic.written(&mut probe, first).ok()?;
-    let available = first + topic.pending(&probe).ok()?.len();
-    buf.resize(available.min(buf.capacity()), 0);
-    let used = hermes_broker::stage(topic, reader, buf).ok()?;
-    buf.truncate(used);
+    // A live chunk may end anywhere. Copy at most two slices across wrap.
+    buf.clear();
+    for _ in 0..2 {
+        let bytes = topic.pending(reader).ok()?;
+        let n = bytes.len().min(buf.capacity() - buf.len());
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&bytes[..n]);
+        topic.written(reader, n).ok()?;
+    }
     Some(batch)
 }
 
@@ -286,7 +285,6 @@ impl Drop for Workers {
 }
 
 struct Peer {
-    last: Option<Instant>,
     socket: TcpStream,
     batch: u128,
     offset: usize,
@@ -296,14 +294,19 @@ struct Peer {
 impl Peer {
     // Combine queued batches without copying. A short write may stop anywhere,
     // including inside the first or last frame of a wrapped ring.
-    fn write(&mut self, history: &VecDeque<Batch>, start: u128, budget: usize) -> io::Result<()> {
+    fn write(
+        &mut self,
+        history: &VecDeque<(Batch, Subscription)>,
+        start: u128,
+        budget: usize,
+    ) -> io::Result<()> {
         // send_ready retains only peers at or after start. Each join starts
         // at end and writes stop there, so the distance fits history.len().
         let index = (self.batch - start) as usize;
         let mut slices = [IoSlice::new(&[]); MAX_SLICES];
         let mut used = 0;
         let mut left = budget;
-        for data in history.iter().skip(index).take(slices.len()) {
+        for (data, _) in history.iter().skip(index).take(slices.len()) {
             let offset = if used == 0 { self.offset } else { 0 };
             let rest = data.get(offset..).ok_or(io::ErrorKind::InvalidData)?;
             let n = left.min(rest.len());
@@ -324,7 +327,7 @@ impl Peer {
         }
         // The socket accepted a prefix of exactly these slices. The first
         // offset was checked above and all subsequent batches start at zero.
-        for data in history.iter().skip(index) {
+        for (data, _) in history.iter().skip(index) {
             let available = data.len() - self.offset;
             if n < available {
                 self.offset += n;
@@ -341,32 +344,19 @@ impl Peer {
     }
 }
 
-fn return_socket(
-    out: &mpsc::SyncSender<Subscriber>,
-    socket: TcpStream,
-    last: Option<Instant>,
-    progress: Instant,
-    data: &[u8],
-    offset: usize,
-    frame: usize,
-) -> bool {
-    if last.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
-        return false;
+impl Peer {
+    // The writer resumes at the end of this batch after sending its suffix.
+    // Preserve the last progress time so handoff cannot reset a stall timeout.
+    fn resume(self, batch: &[u8], end: Subscription, frame: usize) -> io::Result<Subscriber> {
+        let rest = batch.get(self.offset..).ok_or(io::ErrorKind::InvalidData)?;
+        let mut bytes = buffer(frame.max(rest.len()))?;
+        bytes[..rest.len()].copy_from_slice(rest);
+        Ok(Subscriber {
+            socket: self.socket,
+            progress: self.progress,
+            state: hermes_broker::Subscriber::resume(bytes, end, rest.len()).map_err(protocol)?,
+        })
     }
-    // Limits::validate accounts for a frame plus a Resync header per reader.
-    let Ok(bytes) = buffer(frame + HEADER) else {
-        return false;
-    };
-    let Ok(state) = hermes_broker::Subscriber::recover(bytes, data, offset) else {
-        return false;
-    };
-    out.try_send(Subscriber {
-        socket,
-        progress,
-        state,
-        last_recovery: Some(Instant::now()),
-    })
-    .is_ok()
 }
 
 struct Output {
@@ -374,7 +364,7 @@ struct Output {
     return_to: mpsc::SyncSender<Subscriber>,
     peers: Vec<Peer>,
     set: Vec<Interest>,
-    history: VecDeque<Batch>,
+    history: VecDeque<(Batch, Subscription)>,
     // At most u64::MAX published frames, each shorter than 2^34 bytes.
     end: u128,
     depth: usize,
@@ -411,50 +401,30 @@ impl Output {
             returned,
         ))
     }
-    // A worker must recover the suffix before releasing the batch that
-    // owns it. A returned socket holds at most one frame plus Resync.
-    fn recover(&mut self, all: bool) -> usize {
-        let start = self.end - self.history.len() as u128;
-        let mut closed = 0;
-        // Recover before removing the oldest batch. A caught-up peer is
-        // exactly at end with offset zero and needs no suffix.
-        for peer in self.peers.extract_if(.., |p| all || p.batch == start) {
-            let data = self
-                .history
-                .get((peer.batch - start) as usize)
-                .map_or(&[][..], |b| b.as_slice());
-            if !return_socket(
-                &self.return_to,
-                peer.socket,
-                peer.last,
-                peer.progress,
-                data,
-                peer.offset,
-                self.frame,
-            ) {
-                closed += 1;
-            }
-        }
-        closed
-    }
-
     fn receive(&mut self, msg: Message, state: &State) {
         match msg {
-            Message::Join(socket, last) => self.peers.push(Peer {
-                last,
+            Message::Join(socket) => self.peers.push(Peer {
                 socket,
                 batch: self.end,
                 offset: 0,
                 progress: Instant::now(),
             }),
-            Message::Data(bytes) => {
+            Message::Data(bytes, end) => {
                 self.delivering = true;
                 if self.history.len() == self.depth {
-                    let closed = self.recover(false);
-                    state.active.fetch_sub(closed, Ordering::AcqRel);
-                    self.history.pop_front();
+                    let start = self.end - self.history.len() as u128;
+                    if let Some((old, cursor)) = self.history.pop_front() {
+                        for peer in self.peers.extract_if(.., |p| p.batch == start) {
+                            if !peer
+                                .resume(&old, cursor, self.frame)
+                                .is_ok_and(|c| self.return_to.try_send(c).is_ok())
+                            {
+                                state.active.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                    }
                 }
-                self.history.push_back(bytes);
+                self.history.push_back((bytes, end));
                 self.end += 1;
             }
         }
@@ -475,23 +445,15 @@ impl Output {
     ) -> Option<Duration> {
         if state.lost.load(Ordering::Acquire) {
             // The writer cannot enqueue more until this flag clears.
-            let mut closed = self.recover(true);
+            // The ring has already overwritten unqueued bytes. No peer
+            // in this group can continue through the missing interval.
+            // Returned peers still own their slots until writer reclamation.
+            let mut closed = self.peers.len();
+            self.peers.clear();
             self.history.clear();
             self.delivering = false;
-            while let Ok(msg) = recv.try_recv() {
-                if let Message::Join(socket, last) = msg
-                    && !return_socket(
-                        &self.return_to,
-                        socket,
-                        last,
-                        Instant::now(),
-                        &[],
-                        0,
-                        self.frame,
-                    )
-                {
-                    closed += 1;
-                }
+            while let Ok(message) = recv.try_recv() {
+                closed += usize::from(matches!(message, Message::Join(_)));
             }
             state.active.fetch_sub(closed, Ordering::AcqRel);
             state.busy.store(false, Ordering::Release);
@@ -605,6 +567,23 @@ impl Output {
 mod tests {
     use super::*;
 
+    impl Subscriber {
+        pub(super) fn live(
+            socket: TcpStream,
+            topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
+        ) -> Self {
+            let mut image = SharedSnapshot::new(topic).unwrap();
+            while !image.state.is_ready() {
+                image.step(topic).unwrap();
+            }
+            let mut client = Self::new(socket, HEADER + 2).unwrap();
+            let data = image.state.image(&image.bytes).unwrap();
+            let n = client.state.pending(topic, Some(data)).unwrap().len();
+            client.state.written(n).unwrap();
+            client
+        }
+    }
+
     fn pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let receiver = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -620,13 +599,18 @@ mod tests {
     fn short_writes_and_join_between_chunks() {
         let (mut output, _) = Output::new(2, 4, 4, HEADER + 2).unwrap();
         let state = State::default();
+        let mut slots = [Slot::EMPTY];
+        let mut ring = [0; HEADER];
+        let topic = Topic::new(&mut slots, std::alloc::System, 0, &mut ring, 0).unwrap();
+        let mut end = topic.subscribe();
+        topic.read(&mut end, &mut [0; HEADER]).unwrap();
         let (a, mut first) = pair();
         let (b, mut second) = pair();
-        output.receive(Message::Join(a, None), &state);
-        output.receive(Message::Data(Arc::new(b"abc".to_vec())), &state);
-        output.receive(Message::Join(b, None), &state);
-        output.receive(Message::Data(Arc::new(b"defghi".to_vec())), &state);
-        output.receive(Message::Data(Arc::new(b"j".to_vec())), &state);
+        output.receive(Message::Join(a), &state);
+        output.receive(Message::Data(Arc::new(b"abc".to_vec()), end), &state);
+        output.receive(Message::Join(b), &state);
+        output.receive(Message::Data(Arc::new(b"defghi".to_vec()), end), &state);
+        output.receive(Message::Data(Arc::new(b"j".to_vec()), end), &state);
         for _ in 0..3 {
             output.send_ready();
         }
@@ -639,49 +623,51 @@ mod tests {
     }
 
     #[test]
-    fn history_overrun_returns_only_the_lagged_peer_with_its_frame_suffix() {
-        let (mut output, recv) = Output::new(2, 1, HEADER + 2, HEADER + 2).unwrap();
+    fn queue_overrun_resumes_mid_frame_from_history_without_another_snapshot() {
+        let (mut output, recv) = Output::new(2, 1, 5, HEADER + 2).unwrap();
         let state = State::default();
         state.active.store(2, Ordering::Release);
         let (slow, mut client) = pair();
         let (fast, mut healthy) = pair();
-        let frame = Frame::Delete { seq: 1, key: b"k" }
-            .encode(&mut [0; HEADER])
-            .unwrap()
-            .concat();
-        let next = Frame::Delete { seq: 2, key: b"x" }
-            .encode(&mut [0; HEADER])
-            .unwrap()
-            .concat();
-        let skipped = Frame::Delete { seq: 3, key: b"q" }
-            .encode(&mut [0; HEADER])
-            .unwrap()
-            .concat();
-        output.receive(Message::Join(slow, None), &state);
-        output.receive(
-            Message::Data(Arc::new([&frame[..], &next, &skipped].concat())),
-            &state,
-        );
-        output.send_ready();
-        output.receive(Message::Join(fast, None), &state);
-        output.receive(Message::Data(Arc::new(frame.clone())), &state);
-        assert_eq!(output.peers.len(), 1);
-        let mut recovering = recv.try_recv().unwrap();
         let mut slots = [Slot::EMPTY];
-        let mut ring = [0; HEADER];
-        let topic = Topic::new(&mut slots, std::alloc::System, 2, &mut ring, 0).unwrap();
-        while !recovering.state.waiting() {
-            recovering.write_resumable(&topic, None, 5).unwrap();
-        }
-        let mut resync = [0; HEADER];
-        Frame::Resync.encode(&mut resync).unwrap();
-        let expected = [&frame[..], &next, &resync].concat();
-        let mut bytes = vec![0; expected.len()];
-        client.read_exact(&mut bytes).unwrap();
-        assert_eq!(bytes, expected);
+        let mut ring = [0; 2 * (HEADER + 2)];
+        let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut ring, 0).unwrap();
+        let mut cursor = topic.subscribe();
+        topic.read(&mut cursor, &mut [0; HEADER]).unwrap();
+        let mut pool = [Arc::new(Vec::with_capacity(HEADER + 2))];
+        output.receive(Message::Join(slow), &state);
+        topic.put(b"k", b"v", 9).unwrap();
+        let first = stage(&mut pool, &topic, &mut cursor).unwrap().clone();
+        output.receive(Message::Data(first.clone(), cursor), &state);
         output.send_ready();
-        healthy.read_exact(&mut bytes[..frame.len()]).unwrap();
-        assert_eq!(&bytes[..frame.len()], frame);
+        assert_eq!(output.peers[0].offset, 5);
+        output.receive(Message::Join(fast), &state);
+        topic.delete(b"k").unwrap();
+        let second = Arc::new(topic.pending(&cursor).unwrap().to_vec());
+        topic.written(&mut cursor, second.len()).unwrap();
+        output.receive(Message::Data(second.clone(), cursor), &state);
+        assert_eq!(output.peers.len(), 1);
+        for _ in 0..20 {
+            output.send_ready();
+        }
+        // Losing the worker cannot release the returned socket's admission slot.
+        let (_tx, rx) = mpsc::sync_channel(1);
+        state.lost.store(true, Ordering::Release);
+        output.turn(&rx, &state, Duration::ZERO).unwrap();
+        assert_eq!(state.active.load(Ordering::Acquire), 1);
+        let mut lagging = recv.try_recv().unwrap();
+        for _ in 0..20 {
+            if lagging.state.has_pending(&topic, None).unwrap() {
+                lagging.write_resumable(&topic, None, 5).unwrap();
+            }
+        }
+        assert!(lagging.state.continuation() == Some(cursor));
+        let expected = [first.as_slice(), second.as_slice()].concat();
+        let mut actual = vec![0; expected.len()];
+        client.read_exact(&mut actual).unwrap();
+        assert_eq!(actual, expected);
+        healthy.read_exact(&mut actual[..second.len()]).unwrap();
+        assert_eq!(&actual[..second.len()], second.as_slice());
     }
 
     #[test]
@@ -738,7 +724,7 @@ mod tests {
         let batches: Vec<_> = inboxes
             .iter()
             .map(|inbox| {
-                let Message::Data(batch) = inbox.try_recv().unwrap() else {
+                let Message::Data(batch, _) = inbox.try_recv().unwrap() else {
                     panic!("expected data")
                 };
                 batch
@@ -755,7 +741,7 @@ mod tests {
         topic.delete(b"k").unwrap();
         workers.distribute(&topic);
         for inbox in inboxes {
-            let Message::Data(batch) = inbox.try_recv().unwrap() else {
+            let Message::Data(batch, _) = inbox.try_recv().unwrap() else {
                 panic!("expected data")
             };
             assert_eq!(
@@ -794,10 +780,10 @@ mod tests {
         let (socket, _client) = pair();
         workers.workers[0]
             .send
-            .try_send(Message::Join(socket, None))
+            .try_send(Message::Join(socket))
             .unwrap();
         let read = |index: usize, seq: u64| {
-            let Message::Data(batch) = inboxes[index].try_recv().unwrap() else {
+            let Message::Data(batch, _) = inboxes[index].try_recv().unwrap() else {
                 panic!("expected data")
             };
             assert!(
@@ -806,7 +792,7 @@ mod tests {
         };
         topic.put(b"k", b"a", 9).unwrap();
         assert!(workers.distribute(&topic));
-        assert!(matches!(inboxes[0].try_recv(), Ok(Message::Join(_, _))));
+        assert!(matches!(inboxes[0].try_recv(), Ok(Message::Join(_))));
         read(1, 1);
         workers.workers[1]
             .state
@@ -821,7 +807,7 @@ mod tests {
         let mut clients = vec![Subscriber::live(socket, &topic)];
         workers.handoff(&mut clients, &topic);
         assert!(clients.is_empty());
-        assert!(matches!(inboxes[1].try_recv(), Ok(Message::Join(_, _))));
+        assert!(matches!(inboxes[1].try_recv(), Ok(Message::Join(_))));
         read(0, 1);
         assert!(workers.distribute(&topic));
         assert!(inboxes[0].try_recv().is_err());
@@ -842,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_handoff_delivery_and_recovery_schedules() {
+    fn bounded_handoff_delivery_and_lag_schedules() {
         #[derive(Clone, Copy, Debug)]
         enum Action {
             Publish,
@@ -892,7 +878,7 @@ mod tests {
                     }
                     Action::Reclaim => workers.reclaim(&mut clients),
                 }
-                assert_eq!(workers.active() + clients.len(), 1, "{trace:?}");
+                assert!(workers.active() + clients.len() <= 1, "{trace:?}");
             }
 
             // Finish outstanding work without any more publications.
@@ -901,7 +887,7 @@ mod tests {
                 let retry = workers.distribute(&topic);
                 workers.pump();
                 workers.reclaim(&mut clients);
-                assert_eq!(workers.active() + clients.len(), 1, "{trace:?}");
+                assert!(workers.active() + clients.len() <= 1, "{trace:?}");
                 let state = &workers.workers[0].state;
                 if !retry
                     && !state.busy.load(Ordering::Acquire)
@@ -911,25 +897,23 @@ mod tests {
                 }
                 assert!(started.elapsed() < Duration::from_secs(2), "{trace:?}");
             }
-            let recovering = !clients.is_empty();
-            if let Some(client) = clients.first_mut() {
-                assert!(client.last_recovery.is_some());
-                while !client.state.waiting() {
-                    client.write_resumable(&topic, None, limits.budget).unwrap();
+            if let Some(c) = clients.first_mut() {
+                while let Ok(true) = c.state.has_pending(&topic, None) {
+                    c.write_resumable(&topic, None, limits.budget).unwrap();
                 }
             }
+            let lost = workers.active() == 0
+                && clients
+                    .first()
+                    .is_none_or(|c| c.state.has_pending(&topic, None).is_err());
             drop(workers);
             drop(clients);
             let mut bytes = Vec::new();
             reader.read_to_end(&mut bytes).unwrap();
             let mut input = bytes.as_slice();
             let mut delivered = 0;
-            while delivered < published {
-                let (frame, rest) = Frame::decode(input).unwrap().unwrap();
+            while let Some((frame, rest)) = Frame::decode(input).unwrap() {
                 input = rest;
-                if frame == Frame::Resync {
-                    break;
-                }
                 delivered += 1;
                 assert_eq!(
                     frame,
@@ -942,18 +926,21 @@ mod tests {
                     "{trace:?}"
                 );
             }
-            assert!(input.is_empty(), "{trace:?}");
-            assert_eq!(recovering, delivered < published, "{trace:?}");
+            assert!(delivered <= published);
+            if !lost {
+                assert!(input.is_empty(), "{trace:?}");
+                assert_eq!(delivered, published, "{trace:?}");
+            }
         }
     }
 
     #[test]
-    fn ring_overrun_returns_the_same_socket_for_recovery() {
+    fn ring_overrun_closes_the_gap_and_admits_a_fresh_reader() {
         let state = Arc::new(State::default());
         let (send, recv) = mpsc::sync_channel(2);
         let (old, mut old_client) = pair();
         state.active.store(1, Ordering::Release);
-        send.try_send(Message::Join(old, None)).unwrap();
+        send.try_send(Message::Join(old)).unwrap();
         state.busy.store(true, Ordering::Release);
         // Suspend the worker until an actual overflow occurs.
         let mut slots = [Slot::EMPTY; 1];
@@ -1000,14 +987,12 @@ mod tests {
         }
         let mut clients = Vec::new();
         workers.reclaim(&mut clients);
-        assert_eq!(clients.len(), 1);
+        assert!(clients.is_empty());
         assert_eq!(workers.active(), 0);
-        clients[0].write_resumable(&topic, None, HEADER).unwrap();
-        let mut resync = [0; HEADER];
-        old_client.read_exact(&mut resync).unwrap();
-        assert_eq!(Frame::decode(&resync), Ok(Some((Frame::Resync, &[][..]))));
-        let mut snapshot = None;
-        recovery::rejoin(&mut clients, &mut snapshot, &topic);
+        assert_eq!(old_client.read(&mut [0]).unwrap(), 0);
+        let (socket, mut old_client) = pair();
+        clients.push(Subscriber::new(socket, HEADER + 2).unwrap());
+        let mut snapshot = Some(SharedSnapshot::new(&topic).unwrap());
         snapshot.as_mut().unwrap().step(&topic).unwrap();
         clients[0]
             .write_resumable(&topic, snapshot.as_ref(), 128)

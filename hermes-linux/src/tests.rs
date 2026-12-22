@@ -54,12 +54,12 @@ fn invalid_publishers_leave_acknowledged_data_intact() {
         delete.encode(&mut header).unwrap();
         let mut ready = [0; HEADER];
         Frame::Ready { head: 0 }.encode(&mut ready).unwrap();
-        let mut resync = [0; HEADER];
-        Frame::Resync.encode(&mut resync).unwrap();
+        let mut unknown_tag = [0; HEADER];
+        unknown_tag[0] = 4;
         for (bad, truncated) in [
             (&[0; HEADER][..], false),
             (&ready[..], false),
-            (&resync[..], false),
+            (&unknown_tag[..], false),
             (&header[..HEADER - 1], true),
             (&header[..], true),
         ] {
@@ -311,7 +311,7 @@ fn command_prefix_is_independent_of_read_boundaries_and_transient_errors() {
     for invalid in [
         vec![0; HEADER],
         wire(Frame::Ready { head: 0 }),
-        wire(Frame::Resync),
+        vec![4; HEADER],
         wire(put(1, b"x")),
         wire(put(0, b"xx")), // oversized even when fragmented
     ] {

@@ -1,6 +1,5 @@
 //! Single-topic Linux TCP broker with one writer and outbound workers.
 mod linux;
-mod recovery;
 mod workers;
 use super::*;
 use linux::{Interest, READ, WRITE};
@@ -86,8 +85,7 @@ impl Limits {
         let mut total = 0usize;
         for (n, size) in [
             (pool.batches, pool.bytes_per_batch),
-            (self.subscribers + 1, self.frame),
-            (self.subscribers, HEADER),
+            (self.subscribers + 1, pool.bytes_per_batch),
             (pool.batches, 128),
             (self.slots, size_of::<Slot<&crate::Arena>>()),
             (2, self.arena),
@@ -215,7 +213,6 @@ fn serve_with_poll(
     let mut worker_timeout = 100;
     while running() {
         workers.reclaim(&mut clients);
-        recovery::rejoin(&mut clients, &mut snapshot, topic);
         // Transfer caught-up sockets before polling so the writer and inline
         // worker cannot both spend the same socket's budget this turn.
         workers.handoff(&mut clients, topic);
@@ -237,15 +234,9 @@ fn serve_with_poll(
                 .has_pending(topic, snapshot.as_ref().map(|s| &s.state))
             {
                 Ok(pending) => pending,
-                Err(hermes_broker::Error::Topic(TopicError::Lagged)) if !c.state.joining() => {
-                    match c.restart() {
-                        Ok(()) => true,
-                        Err(_) => return false,
-                    }
-                }
                 Err(_) => return false,
             };
-            if !pending && !c.state.waiting() {
+            if !pending {
                 c.progress = Instant::now();
             } else if c.progress.elapsed() > Duration::from_secs(30) {
                 return false;

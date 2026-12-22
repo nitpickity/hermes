@@ -101,117 +101,79 @@ pub enum Error {
 
 /// One subscription. Recreate it from empty storage on reconnect or after an apply error.
 pub struct Subscriber<'a, A: Allocator + Copy> {
-    visible: Log<'a, A>,
-    session: Option<Session<'a, A>>,
+    view: Log<'a, A>,
+    validator: Option<StreamValidator>,
     head: Option<u64>,
 }
 
-struct Session<'a, A: Allocator + Copy> {
-    validator: StreamValidator,
-    staging: Log<'a, A>,
-}
-
 impl<'a, A: Allocator + Copy> Subscriber<'a, A> {
-    /// Half the slots and half the logical byte budget are reserved per view.
-    /// Both views draw from the same allocator during resync.
+    /// All slots and live bytes belong to one view, hidden until Ready.
     pub fn new(
         slots: &'a mut [Slot<A>],
         heap: A,
         max_bytes: usize,
         now: u64,
     ) -> Result<Self, StorageError> {
-        let (next_slots, visible_slots) = slots.split_at_mut(slots.len() / 2);
-        let next_bytes = max_bytes / 2;
         Ok(Self {
-            visible: Log::new(visible_slots, heap, max_bytes - next_bytes, now)?,
-            session: Some(Session {
-                validator: StreamValidator::default(),
-                staging: Log::new(next_slots, heap, next_bytes, now)?,
-            }),
+            view: Log::new(slots, heap, max_bytes, now)?,
+            validator: Some(StreamValidator::default()),
             head: None,
         })
     }
 
-    /// Last visible source sequence. Remains unchanged during replacement.
+    /// Last visible source sequence, including after disconnection.
     pub fn head(&self) -> Option<u64> {
         self.head
     }
 
     pub fn is_live(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|session| session.validator.live_head().is_some())
+        self.validator.is_some() && self.head.is_some()
     }
 
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
-        self.visible.get(key).map(|e| e.value)
+        self.head?;
+        self.view.get(key).map(|e| e.value)
     }
 
     pub fn len(&self) -> usize {
-        self.visible.len()
+        if self.head.is_some() {
+            self.view.len()
+        } else {
+            0
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.visible.is_empty()
+        self.len() == 0
     }
 
-    /// Stop accepting frames after transport or decoding failure. The last
-    /// complete view remains readable and can still expire.
+    /// Stop accepting frames. The last complete view remains readable.
     pub fn disconnect(&mut self) {
-        self.session = None;
+        self.validator = None;
     }
 
-    /// Advance expiry even while idle. Reversed time leaves both views and
-    /// the subscription unchanged.
+    /// Advance expiry even while idle or disconnected.
     pub fn advance(&mut self, now: u64) -> Result<(), StorageError> {
-        // Both active views start at the same time and advance together.
-        // The only possible error, reversed time, is caught by the first call.
-        self.visible.advance(now)?;
-        if let Some(session) = &mut self.session
-            && session.validator.live_head().is_none()
-        {
-            session.staging.advance(now)?;
-        }
-        Ok(())
+        self.view.advance(now)
     }
 
-    /// Apply one decoded frame at the last explicitly supplied time.
-    /// On error, disconnect without changing the visible view or its head.
+    /// A failed frame disconnects the session and leaves the visible head intact.
     pub fn apply(&mut self, frame: Frame<'_>) -> Result<(), Error> {
-        // Restore the subscription only after validation and application succeed.
-        let mut session = self.session.take().ok_or(Error::Disconnected)?;
-        session.validator.accept(frame).map_err(Error::Protocol)?;
-        let live_head = session.validator.live_head();
-        let target = if live_head.is_some() {
-            &mut self.visible
-        } else {
-            &mut session.staging
-        };
+        let mut validator = self.validator.take().ok_or(Error::Disconnected)?;
+        validator.accept(frame).map_err(Error::Protocol)?;
         match frame {
-            // Ready left staging empty. Catch its clock up before loading.
-            Frame::Resync => session
-                .staging
-                .advance(self.visible.now())
-                .map_err(Error::Storage)?,
-            Frame::Ready { .. } => {
-                core::mem::swap(&mut self.visible, &mut session.staging);
-                // Both views share one allocator. Release superseded blocks now.
-                // Construction only checks slot count, already validated for this slice.
-                let (slots, heap, limit) = session.staging.into_storage();
-                session.staging =
-                    Log::new(slots, heap, limit, self.visible.now()).map_err(Error::Storage)?;
-            }
+            Frame::Ready { .. } => {}
             Frame::Put(e) => {
-                target
+                self.view
                     .put(e.key, e.value, e.expires_at)
                     .map_err(Error::Storage)?;
             }
             Frame::Delete { key, .. } => {
-                target.delete(key).map_err(Error::Storage)?;
+                self.view.delete(key).map_err(Error::Storage)?;
             }
         }
-        self.head = live_head.or(self.head);
-        self.session = Some(session);
+        self.head = validator.live_head();
+        self.validator = Some(validator);
         Ok(())
     }
 }

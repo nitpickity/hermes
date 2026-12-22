@@ -32,11 +32,10 @@ Puts expire after 60 seconds. Append `HOST:PORT` to override the default
 publisher address `127.0.0.1:7700` or subscriber address `127.0.0.1:7701`.
 The watcher receives the entire topic and prints the selected key's
 current value after Ready and when it changes. One read can combine several
-updates. It handles Resync on the same connection. On disconnect, restart
+updates. On disconnect, restart
 the watcher to build a fresh view.
 
-The example assumes 64 KiB frames and two views of 100,000 slots and 64 MiB
-each. Adjust these for larger topics or expiry overlap. The adapter keeps
+The example assumes 64 KiB frames and one view of 100,000 slots and 64 MiB. Adjust these for larger topics or expiry overlap. The adapter keeps
 partial frames across reads and advances expiry during idle timeouts.
 
 For a [self-contained demo](../hermes-linux/examples/demo.rs) with two readers, run
@@ -54,14 +53,13 @@ cargo run -p hermes-linux --example demo
   `pending()` counts the outcomes still unknown. For large batches, read
   replies concurrently so neither socket direction blocks the other.
   A malformed reply freezes the pending count. Discard the connection.
-- **Subscriber.** `Subscriber::new(slots, heap, max_bytes, now)` divides
-  slots and the live byte limit between the visible and staging views.
-  The shared allocator must accommodate both, including [expiry overlap](../hermes-core/TOPIC.md#expiry-and-subscriber-capacity).
+- **Subscriber.** `Subscriber::new(slots, heap, max_bytes, now)` uses all slots
+  and the live byte budget for one map. Allow for [expiry overlap](../hermes-core/TOPIC.md#expiry-and-subscriber-capacity).
   Call `advance(now)` before applying a group of frames and while idle.
   Supply nondecreasing Unix seconds. `apply(frame)` uses that time.
   `head()` is absent until the first Ready.
-  During recovery `is_live()` is false and `get` reads the last complete
-  view with local expiry. A failed frame disconnects the subscriber.
+  The map stays private until Ready. A failed frame disconnects the
+  subscriber. A complete view remains readable with local expiry.
   A reversed clock reading can be corrected and retried.
 
 ## Wire format
@@ -78,9 +76,6 @@ tag:u8  sequence:u64  expires_at:u64  key_len:u32  value_len:u32  key  value
 | 1 | Put | Absolute expiry in Unix seconds. An empty value is valid. |
 | 2 | Delete | Expiry and value length are zero. |
 | 3 | Ready | Sequence is the snapshot head. Expiry and both lengths are zero. |
-| 4 | Resync | Subscriber only. All 24 bytes after the tag are zero. |
-
-The Linux broker uses [in-stream recovery](../hermes-linux/README.md#recovering-without-reconnecting).
 
 ## Publish
 
@@ -111,10 +106,7 @@ the outcome unknown. Idle publisher connections time out after 60 seconds.
 3. At `Ready(head)`, expose the map. A cached snapshot may have newer
    changes waiting in history. Expect consecutive updates from `head + 1`.
 4. Advance local time even when idle. Expiry sends no frame.
-5. On Resync during live delivery, repeat steps 2 and 3. Keep expiring the
-   old map until the replacement is ready. Replace the entire map at Ready,
-   whose head must be at least the last live sequence before Resync.
-6. On EOF or a decoding or transport failure, call `disconnect()` if you
+5. On EOF or a decoding or transport failure, call `disconnect()` if you
    keep the subscriber. Its last view remains readable and may be stale.
    Reconnect with a new subscriber. You can reuse the same slots and allocator.
 

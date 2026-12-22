@@ -1,6 +1,6 @@
 use crate::{Error, HEADER, Topic, TopicError};
 use core::ops::{DerefMut, Range};
-use hermes_core::{Frame, Subscription};
+use hermes_core::Subscription;
 
 /// Progress building a shared snapshot. Keep its bytes in one host buffer.
 /// The buffer may grow between steps but its staged prefix must stay intact.
@@ -77,11 +77,9 @@ pub struct Image<'a> {
 enum Position {
     Snapshot(Option<Subscription>),
     Live(Subscription),
-    Resync,
 }
 
-/// One subscriber. Storage holds a complete live frame or a recovery suffix
-/// and Resync. Snapshot bytes are borrowed directly from the shared image.
+/// One subscriber. Storage holds unsent live bytes. Snapshot bytes are borrowed directly from the shared image.
 pub struct Subscriber<B> {
     storage: B,
     position: Position,
@@ -100,22 +98,20 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
         })
     }
 
-    pub fn joining(&self) -> bool {
-        matches!(self.position, Position::Snapshot(_))
-    }
-
-    /// True after the Resync marker drains. Start a fresh snapshot for this reader.
-    pub fn waiting(&self) -> bool {
-        matches!(self.position, Position::Resync) && self.pending.is_empty()
-    }
-
-    pub fn rejoin(&mut self) -> Result<(), Error> {
-        if !self.waiting() {
+    /// Continue the same live stream after a worker handoff. The first
+    /// `unsent` bytes in storage must immediately precede `cursor`.
+    pub fn resume(storage: B, cursor: Subscription, unsent: usize) -> Result<Self, Error> {
+        if !cursor.is_ready() || unsent > storage.len() {
             return Err(Error::InvalidProgress);
         }
-        self.position = Position::Snapshot(None);
-        self.pending = 0..0;
-        Ok(())
+        let mut reader = Self::new(storage)?;
+        reader.position = Position::Live(cursor);
+        reader.pending = 0..unsent;
+        Ok(reader)
+    }
+
+    pub fn joining(&self) -> bool {
+        matches!(self.position, Position::Snapshot(_))
     }
 
     /// A worker may take over only once all previously staged bytes are sent.
@@ -138,12 +134,11 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
                 Ok(self.pending.start < snapshot.used)
             }
             Position::Live(cursor) => Ok(topic.has_pending(&cursor)? || !self.pending.is_empty()),
-            _ => Ok(!self.pending.is_empty()),
         }
     }
 
     /// Offer bytes for one write. Reuse the same image until the reader
-    /// leaves it. A live lag can be recovered with `resync`.
+    /// leaves it. On lag close the connection.
     pub fn pending<'a>(
         &'a mut self,
         topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
@@ -162,14 +157,13 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
             }
             Position::Live(cursor) => {
                 if self.pending.is_empty() {
-                    let n = stage(topic, cursor, &mut self.storage)?;
+                    let n = topic.read(cursor, &mut self.storage)?;
                     self.pending = 0..n;
                 } else {
                     topic.has_pending(cursor)?;
                 }
                 Ok(&self.storage[self.pending.clone()])
             }
-            _ => Ok(&self.storage[self.pending.clone()]),
         }
     }
 
@@ -187,112 +181,4 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
         }
         Ok(())
     }
-
-    /// On live history loss, finish just the frame already started, then
-    /// send Resync. No previously unstarted frame is exposed after the loss.
-    pub fn resync(&mut self) -> Result<(), Error> {
-        if !matches!(self.position, Position::Live(_)) {
-            return Err(Error::InvalidProgress);
-        }
-        let start = self.pending.start;
-        let end = if self.pending.is_empty() {
-            start
-        } else {
-            frame_end(&self.storage[..self.pending.end], start)?
-        };
-        let len = end - start;
-        if len > self.storage.len() - HEADER {
-            return Err(Error::InvalidCapacity);
-        }
-        if len != 0 {
-            self.storage.copy_within(start..end, 0);
-        }
-        self.restart(len)
-    }
-
-    /// Reclaim a live connection from a worker which has lost history.
-    /// Finish only the frame started in `chunk` before sending Resync.
-    pub fn recover(storage: B, chunk: &[u8], sent: usize) -> Result<Self, Error> {
-        let mut reader = Self::new(storage)?;
-        let end = frame_end(chunk, sent)?;
-        let len = end - sent;
-        if len > reader.storage.len() - HEADER {
-            return Err(Error::InvalidCapacity);
-        }
-        reader.storage[..len].copy_from_slice(&chunk[sent..end]);
-        reader.restart(len)?;
-        Ok(reader)
-    }
-
-    // Both paths reserve HEADER bytes after the saved suffix.
-    fn restart(&mut self, len: usize) -> Result<(), Error> {
-        let end = len + HEADER;
-        Frame::Resync
-            .encode_into(&mut self.storage[len..end])
-            .map_err(|_| Error::InvalidCapacity)?;
-        self.pending = 0..end;
-        self.position = Position::Resync;
-        Ok(())
-    }
-}
-
-/// End of the last started frame in a batch beginning on a frame boundary.
-fn frame_end(bytes: &[u8], sent: usize) -> Result<usize, Error> {
-    if sent > bytes.len() {
-        return Err(Error::InvalidProgress);
-    }
-    let mut through = 0;
-    while through < sent {
-        let (_, rest) = Frame::decode(&bytes[through..])
-            .map_err(|_| Error::InvalidProgress)?
-            .ok_or(Error::InvalidProgress)?;
-        through = bytes.len() - rest.len();
-    }
-    Ok(through)
-}
-
-/// Stage a shareable batch of complete live frames, including across wrap.
-/// The cursor advances only through the returned prefix. Retain the batch
-/// until sent. On insufficient capacity the cursor remains unchanged.
-pub fn stage(
-    topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
-    reader: &mut Subscription,
-    out: &mut [u8],
-) -> Result<usize, Error> {
-    let mut pos = *reader;
-    let mut used = 0;
-    while used < out.len() {
-        let bytes = topic.pending(&pos)?;
-        if bytes.is_empty() {
-            break;
-        }
-        let n = bytes.len().min(out.len() - used);
-        out[used..used + n].copy_from_slice(&bytes[..n]);
-        topic.written(&mut pos, n)?;
-        used += n;
-    }
-    let mut input = &out[..used];
-    while let Some((_, rest)) = Frame::decode(input).map_err(|_| Error::InvalidProgress)? {
-        input = rest;
-    }
-    let complete = used - input.len();
-    if complete == 0 && !topic.pending(reader)?.is_empty() {
-        return Err(Error::InvalidCapacity);
-    }
-    if complete == used {
-        *reader = pos;
-    } else {
-        let mut pos = *reader;
-        let mut left = complete;
-        while left > 0 {
-            let n = topic.pending(&pos)?.len().min(left);
-            if n == 0 {
-                return Err(Error::InvalidProgress);
-            }
-            topic.written(&mut pos, n)?;
-            left -= n;
-        }
-        *reader = pos;
-    }
-    Ok(complete)
 }

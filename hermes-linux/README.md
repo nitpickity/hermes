@@ -25,47 +25,22 @@ keeps the topic after shutdown or an error. See the [broker contract](SPEC.md).
 The embedded host uses the supplied topic’s allocator and the default I/O
 limits. The CLI also offers startup configuration.
 
-## Recovering without reconnecting
+## Slow readers
 
-All broker subscribers must understand Resync. There is no negotiation.
-Start the broker and the [example reader](examples/resync.rs) in separate
-terminals.
+A reader that falls behind its worker can catch up on the same connection.
+The worker hands the socket back to the writer with the unsent suffix of
+its current batch and the position immediately after that batch. The writer
+sends the suffix and continues from the ring. The reader sees consecutive
+updates without repeating the snapshot.
 
-```sh
-cargo run --release --bin hermes-broker
-cargo run --release -p hermes-linux --example resync
-```
+If required bytes have been overwritten, the broker closes the connection.
+The [example watcher](../hermes-client/examples/tcp.rs) reports the failure.
+Each connection starts with a snapshot. Subscribers send no resume request.
 
-When a live reader loses its place, the broker finishes any partially
-sent frame, sends Resync, and stages a replacement snapshot on the same TCP
-connection. Resync is tag 4 followed by 24 zero bytes. Publishers cannot
-send it. The core decoder returns `Frame::Resync`. A worker returns
-the socket to the writer while keeping its connection slot. Recovery never clears the source log.
-
-For example, if the client last saw sequence 101 and missed a deletion,
-a recovery might look like this.
-
-```text
-Put(101) → Resync → Put(97) → Put(105) → Ready(106) → Put(107)
-```
-
-At Resync, start an empty private map. Keep using the same stream validator so
-it can reject a replacement head below the last live sequence. Continue
-expiring keys in the previous visible map. It may be stale until Ready.
-At Ready, replace the whole visible map, including removal of any keys
-absent from the replacement. Then enforce consecutive live sequences again.
-The example uses the default frame limit and assumes a trusted source.
-
-The broker prioritizes new joins and healthy live readers over recovery.
-After Resync, readers wait for a fresh snapshot. New readers can still join
-the current snapshot while capacity permits. If joins keep overlapping,
-recovering readers can hit the 30-second stall timeout and need to reconnect
-even after publishing stops.
-
-A second loss within 30 seconds, overrun during snapshot delivery, allocation
-failure, stalled output or a socket error can still require reconnecting.
-Each writer-side subscriber reserves one maximum frame plus a Resync header.
-Handoff releases this storage. Returning a socket for recovery reserves it again.
+Size `--ring` for the encoded changes produced while a reader is behind.
+For example, 100 MiB/s for two seconds needs 200 MiB of history plus room
+for bursts. Catch-up requires the reader to drain faster than new data
+arrives. A larger ring only delays loss under sustained overload.
 
 ## Outbound workers
 
@@ -97,10 +72,9 @@ FIFO or busy worker leaves the next bytes in the ring. While bytes are
 waiting, the writer polls for at most 1 ms so it retries even if no more
 publications arrive. The writer never waits for an outbound send.
 
-A reader that falls out of its worker's history resyncs individually.
-If a worker's unqueued bytes have already been overwritten in the ring,
-only that worker's group needs a new snapshot. The log and publisher
-acknowledgements remain independent of subscriber delivery.
+If a worker’s unqueued bytes have already been overwritten in the ring,
+the worker closes its group. Other groups and publisher acknowledgements
+remain independent.
 
 ## Scheduling
 
@@ -165,6 +139,9 @@ fit the arena. Each publisher also reserves one reply byte per minimum
 frame in its receive buffer. A shared join snapshot can reserve up to
 `live_bytes + (live_keys + 1) × 25 + ring_capacity` bytes at scan start.
 Budget separately for connection metadata and kernel buffers.
+
+A writer-side reader uses a frame-sized buffer. A reader returning from
+a worker can instead need up to one chunk for its unsent suffix.
 
 The shared pool reserves space for
 `1 + workers × (queue + 1)` chunks at startup. Each holds up to

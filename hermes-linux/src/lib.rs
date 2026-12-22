@@ -180,23 +180,16 @@ impl SharedSnapshot {
 struct Subscriber {
     socket: TcpStream,
     progress: Instant,
-    last_recovery: Option<Instant>,
     state: hermes_broker::Subscriber<Vec<u8>>,
 }
 
 impl Subscriber {
     fn new(socket: TcpStream, frame: usize) -> io::Result<Self> {
-        let state = hermes_broker::Subscriber::new(buffer(
-            frame
-                .checked_add(HEADER)
-                .ok_or(io::ErrorKind::InvalidInput)?,
-        )?)
-        .map_err(protocol)?;
+        let state = hermes_broker::Subscriber::new(buffer(frame)?).map_err(protocol)?;
         Ok(Self {
             socket,
             state,
             progress: Instant::now(),
-            last_recovery: None,
         })
     }
 

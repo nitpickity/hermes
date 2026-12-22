@@ -42,26 +42,25 @@ Serialize mutations and call `topic.advance(unix_seconds)` even when idle.
    ready. Keep the staged prefix intact. A short buffer may need to grow to
    fit an entire preloaded frame. Keep checking `snapshot.check(&topic)`
    while the image is cached. Discard a lagged image and close its joiners.
-2. Give each `Subscriber` a buffer of at least the largest live frame plus
-   `HEADER` bytes for recovery. Offer the same `snapshot.image(&bytes)` to
+2. Give each `Subscriber` at least `HEADER` bytes of live scratch space.
+   Offer the same `snapshot.image(&bytes)` to
    all its joiners. They may read a staged prefix before the build finishes.
 3. Use `has_pending` to decide whether to request write readiness. Send a
    prefix of `pending` and call `written(n)` only for bytes accepted. After
    Ready drains, the subscriber follows the live stream independently.
    Pass `None` for the image when live. The returned bytes borrow no topic
    storage, so a host can publish while a write is in flight.
-4. On live `TopicError::Lagged`, settle any outstanding write count first.
-   Call `resync()` to finish any started frame and send Resync. Once
-   `waiting()` is true, call `rejoin()` and supply a **fresh** snapshot
-   captured after the loss. Never substitute an older cached Ready.
-   Disconnect if recovery cannot be completed.
+4. On `TopicError::Lagged`, close the connection. A new subscription
+   starts with a snapshot. A stream may end inside a frame.
 
 For shared live delivery, `continuation()` gives a cursor after all staged
-bytes drain. A worker can take over at that boundary. Use `stage` on a copy
-of the cursor, commit it once the batch is queued, and retain the bytes
-through short writes. `Subscriber::recover` takes the batch and offset of a
-lagging worker peer. Connections, snapshots and cursors belong to one topic
-lifetime. Preserve that association across every handoff.
+bytes drain. A worker can take over at that boundary. Copy live bytes
+using a copy of the cursor and commit progress once the batch is queued.
+Retain the bytes and the cursor immediately after them. To hand a slow
+socket back, copy the unsent suffix of its current batch to the start of
+its buffer and call `Subscriber::resume(buffer, cursor, suffix_len)`.
+The suffix and subsequent history form one continuous byte stream even
+when a write ends inside a frame. Keep cursors with their original topic.
 
 ### Transport failures
 
@@ -72,4 +71,4 @@ queued replies. The [Linux host contract](../hermes-linux/SPEC.md) gives
 one concrete policy for retries, timeouts, worker queues and shutdown.
 
 The [deterministic tests](tests/flows.rs) exercise fragmentation, malformed
-suffixes, capacity rejection, shared joins, lag, recovery offsets and wrap.
+suffixes, capacity rejection, shared joins, lag, handoff offsets and wrap.

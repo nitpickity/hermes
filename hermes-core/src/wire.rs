@@ -4,15 +4,8 @@ use core::ops::Range;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Frame<'a> {
     Put(Entry<'a>),
-    Delete {
-        seq: u64,
-        key: &'a [u8],
-    },
-    Ready {
-        head: u64,
-    },
-    /// A live subscriber must start a fresh private view.
-    Resync,
+    Delete { seq: u64, key: &'a [u8] },
+    Ready { head: u64 },
 }
 
 #[repr(u8)]
@@ -20,7 +13,6 @@ pub(crate) enum Tag {
     Put = 1,
     Delete = 2,
     Ready = 3,
-    Resync = 4,
 }
 
 impl TryFrom<u8> for Tag {
@@ -31,7 +23,6 @@ impl TryFrom<u8> for Tag {
             1 => Ok(Self::Put),
             2 => Ok(Self::Delete),
             3 => Ok(Self::Ready),
-            4 => Ok(Self::Resync),
             _ => Err(WireError::InvalidHeader),
         }
     }
@@ -98,7 +89,6 @@ impl Header {
         let tag = Tag::try_from(self.0[0])?;
         let valid = match tag {
             Tag::Put => true,
-            Tag::Resync => self.0[1..].iter().all(|&b| b == 0),
             Tag::Delete => self.expires_at() == 0 && self.value_len() == 0,
             Tag::Ready => self.expires_at() == 0 && self.key_len() == 0 && self.value_len() == 0,
         };
@@ -128,7 +118,6 @@ impl<'a> Frame<'a> {
                 entry.value,
             ),
             Self::Delete { seq, key } => (Tag::Delete, seq, 0, key, &[][..]),
-            Self::Resync => (Tag::Resync, 0, 0, &[][..], &[][..]),
             Self::Ready { head } => (Tag::Ready, head, 0, &[][..], &[][..]),
         };
         *header = Header::prepare(tag, expires_at, key.len(), value.len())?.with_seq(seq);
@@ -181,7 +170,6 @@ impl<'a> Frame<'a> {
                 seq,
             }),
             Tag::Delete => Self::Delete { seq, key },
-            Tag::Resync => Self::Resync,
             Tag::Ready => Self::Ready { head: seq },
         };
         Ok(Some((frame, rest)))
@@ -192,35 +180,25 @@ impl<'a> Frame<'a> {
 #[derive(Default)]
 pub struct StreamValidator {
     last_seq: u64,
-    // A replacement may contain older survivors but cannot roll back Ready.
-    min_head: u64,
     live: bool,
 }
 
 impl StreamValidator {
-    /// The latest source sequence after Ready and before the next Resync.
+    /// The latest source sequence after Ready.
     pub fn live_head(&self) -> Option<u64> {
         self.live.then_some(self.last_seq)
     }
 
     /// Apply puts and deletes privately until Ready. Gaps are allowed
     /// during the join. After Ready each sequence must be consecutive.
-    /// Resync is legal only while live. Keep the current view visible
-    /// until the replacement reaches at least the last accepted sequence.
     pub fn accept(&mut self, frame: Frame<'_>) -> Result<(), WireError> {
         let seq = match frame {
-            Frame::Resync if self.live => {
-                self.min_head = self.last_seq;
-                self.last_seq = 0;
-                self.live = false;
-                return Ok(());
-            }
-            Frame::Ready { head } if !self.live && head >= self.last_seq.max(self.min_head) => {
+            Frame::Ready { head } if !self.live && head >= self.last_seq => {
                 self.live = true;
                 self.last_seq = head;
                 return Ok(());
             }
-            Frame::Resync | Frame::Ready { .. } => return Err(WireError::OutOfOrder),
+            Frame::Ready { .. } => return Err(WireError::OutOfOrder),
             Frame::Put(entry) => entry.seq,
             Frame::Delete { seq, .. } => seq,
         };
@@ -324,7 +302,6 @@ fn wire_tags() {
         match byte {
             1 => assert!(matches!(decoded, Ok(Some((Frame::Put(_), []))))),
             2 => assert!(matches!(decoded, Ok(Some((Frame::Delete { .. }, []))))),
-            4 => assert_eq!(decoded, Ok(Some((Frame::Resync, &[][..])))),
             3 => assert!(matches!(decoded, Ok(Some((Frame::Ready { .. }, []))))),
             _ => assert_eq!(decoded, Err(WireError::InvalidHeader)),
         }
@@ -391,49 +368,4 @@ fn fragmented_snapshot_then_live_delete() {
     );
     wire[0] = 3;
     assert_eq!(Frame::decode(&wire), Err(WireError::InvalidHeader));
-}
-
-#[test]
-fn resync_has_no_payload_or_reserved_fields() {
-    let mut bytes = [0xff; HEADER];
-    let parts = Frame::Resync.encode(&mut bytes).unwrap();
-    assert!(parts[1].is_empty() && parts[2].is_empty());
-    assert_eq!(bytes[0], 4);
-    for n in 0..HEADER {
-        assert_eq!(Frame::decode(&bytes[..n]), Ok(None));
-    }
-    assert_eq!(Frame::decode(&bytes), Ok(Some((Frame::Resync, &[][..]))));
-    for n in 1..HEADER {
-        let mut bad = bytes;
-        bad[n] = 1;
-        assert_eq!(Frame::decode(&bad), Err(WireError::InvalidHeader));
-    }
-}
-
-#[test]
-fn resync_preserves_the_previous_live_watermark() {
-    let mut validator = StreamValidator::default();
-    let delete = |seq| Frame::Delete { seq, key: b"k" };
-    assert_eq!(validator.accept(Frame::Resync), Err(WireError::OutOfOrder));
-    validator.accept(Frame::Ready { head: 10 }).unwrap();
-    validator.accept(delete(11)).unwrap();
-    validator.accept(Frame::Resync).unwrap();
-    validator.accept(delete(2)).unwrap();
-    assert_eq!(validator.accept(Frame::Resync), Err(WireError::OutOfOrder));
-    assert_eq!(validator.accept(delete(2)), Err(WireError::OutOfOrder));
-    assert_eq!(
-        validator.accept(Frame::Ready { head: 10 }),
-        Err(WireError::OutOfOrder)
-    );
-    validator.accept(Frame::Ready { head: 11 }).unwrap();
-    assert_eq!(validator.accept(delete(13)), Err(WireError::OutOfOrder));
-    validator.accept(delete(12)).unwrap();
-    validator.accept(Frame::Resync).unwrap();
-    validator.accept(Frame::Ready { head: u64::MAX }).unwrap();
-    validator.accept(Frame::Resync).unwrap();
-    assert_eq!(
-        validator.accept(Frame::Ready { head: 0 }),
-        Err(WireError::OutOfOrder)
-    );
-    validator.accept(Frame::Ready { head: u64::MAX }).unwrap();
 }

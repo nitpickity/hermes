@@ -55,21 +55,16 @@ means success in RAM, with no promise of persistence or subscriber receipt.
 ## Delivery
 
 For each connection, bytes accepted by the socket form an ordered prefix
-of a subscription, possibly followed by recovery streams. Disconnection
-can truncate a frame. A connection that continues after lag must finish
-its current frame before Resync. No path skips a missing live sequence
-and continues as if the subscriber were current.
+of one subscription. Disconnection can truncate a frame. A live stream
+never continues across a missing interval.
 
 - A shared image contains the prefix through Ready. Only initialized
   bytes below `used` are eligible for writing. Each socket advances its
   own offset by the successful write count. A subscriber can use its
   continuation only after sending all bytes through Ready. If that
   continuation expires, discard the image and close dependent readers.
-- Live batches start and end at frame boundaries. Staging probes a copy
-  of the subscription across wrapped history. It advances the real
-  position only through complete frames. A writer-side subscriber retains
-  staged bytes across short writes. On lag it keeps the suffix of the last
-  started frame and replaces unstarted frames with Resync.
+- Live batches can split frames. A writer-side subscriber retains staged
+  bytes across short writes. A worker records the cursor after each batch.
 - The writer hands a socket to a worker only when caught up with no saved
   bytes. A worker's FIFO places each handoff between batches. A full
   queue transfers neither socket ownership nor byte progress. The writer
@@ -77,18 +72,15 @@ and continues as if the subscriber were current.
 - A peer's batch number lies between the oldest retained batch and the
   worker end, inclusive. At the end its offset is zero. A successful
   vectored write consumes exactly that many bytes across successive
-  batches. Before removing a needed batch the worker copies the started
-  frame's suffix and returns the peer for recovery, or closes it.
+  batches. Before removing a needed batch the worker copies its unsent
+  suffix and returns the peer with the cursor after the batch. The writer
+  sends the suffix and continues from that cursor. Handoff preserves the
+  last progress time. Failure to transfer or retain required bytes closes
+  the affected connection.
 - On loss of the worker's continuation, the writer clears its position
-  and marks it lost. No further handoff is eligible until the worker has
-  recovered or closed its peers and drained the obsolete queue.
-- Recovery is best effort. While readers wait after Resync, live delivery
-  continues and new readers may join the current image within the subscriber
-  limit. Once no readers are using that image, the writer captures a fresh
-  one for the waiting group. Writer order establishes freshness independently
-  of timestamps. Overlapping joins can keep the image in use until a waiting
-  reader hits the 30-second stall timeout, even with no new publications.
-  A second loss within 30 seconds may also close the connection.
+  and marks it lost. The worker closes its peers and discards queued
+  messages before accepting new handoffs. Already returned sockets keep
+  their own positions and admission slots.
 
 These rules preserve the [client visibility contract](../hermes-client/SPEC.md).
 They do not guarantee that a slow reader will converge under ongoing load.
@@ -117,7 +109,7 @@ for the remaining buffers and limits.
 | Interrupted or would-block socket operation | Retain pending bytes and progress, then retry on a later turn. |
 | EOF, zero-byte write or permanent socket error | Close the affected connection. Previously applied commands stand. |
 | Unexpected subscriber input | Close the connection. Subscribers cannot publish. |
-| Failed image reservation | Refuse the affected join or recovery group. Leave the topic and independent live streams intact. |
+| Failed image reservation | Refuse the affected join. Leave the topic and independent live streams intact. |
 | Earlier wall-clock reading | Keep the prior topic time. A forward jump can expire entries immediately and permanently. |
 | Stop requested | Stop admission and publisher reads once observed. Attempt to drain queued replies for up to five seconds. A timeout returns an error. |
 
@@ -151,8 +143,7 @@ Run `cargo test --workspace --all-targets` with loopback TCP available.
   startup bounds, stalled clients and shutdown.
 - [Broker tests](../hermes-broker/tests/flows.rs) enumerate cut points in a
   three-frame batch and all 53 rotations and 54 buffer sizes of a two-frame
-  history. [Recovery tests](src/broker/recovery.rs) exercise stale cache
-  replacement and live resumption on TCP.
+  history. They check handoff at every byte offset through a delete.
 - [Worker tests](src/broker/workers.rs) enumerate all 1,024 five-action
   schedules of publish, distribute, pump and reclaim following a single
   inline handoff. They check admission counts after every action and the

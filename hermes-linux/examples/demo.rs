@@ -115,7 +115,7 @@ fn disconnect_after_one_reply_leaves_one_unknown_outcome() {
 }
 
 #[test]
-fn broken_resync_cannot_publish_the_partial_view() {
+fn broken_snapshot_cannot_publish_the_partial_view() {
     use hermes_core::{Entry, Frame, HEADER};
     for malformed in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -135,12 +135,7 @@ fn broken_resync_cannot_publish_the_partial_view() {
                 seq,
             })
         };
-        for frame in [
-            put(1, b"a"),
-            Frame::Ready { head: 1 },
-            Frame::Resync,
-            put(2, b"b"),
-        ] {
+        for frame in [put(1, b"a"), put(2, b"b")] {
             let mut out = [0; HEADER + 2];
             let n = frame.encode_into(&mut out).unwrap();
             writer.write_all(&out[..n]).unwrap();
@@ -164,8 +159,8 @@ fn broken_resync_cannot_publish_the_partial_view() {
             client.apply(Frame::Ready { head: 2 }),
             Err(hermes_client::Error::Disconnected)
         );
-        assert_eq!(client.head(), Some(1));
-        assert_eq!(client.get(b"a"), Some(&b"v"[..]));
+        assert_eq!(client.head(), None);
+        assert_eq!(client.get(b"a"), None);
         assert_eq!(client.get(b"b"), None);
     }
 }

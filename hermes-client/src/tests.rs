@@ -49,79 +49,29 @@ fn invalid_reply_leaves_remaining_outcomes_unknown() {
 }
 
 #[test]
-fn repeated_resyncs_replace_the_whole_view_only_at_ready() {
-    let mut slots = [Slot::EMPTY; 4];
-    let mut subscriber = Subscriber::new(&mut slots, std::alloc::System, 8, 0).unwrap();
-    subscriber.apply(put(1, b"a")).unwrap();
-    subscriber.apply(put(2, b"b")).unwrap();
-    assert!(subscriber.is_empty());
-    assert_eq!(subscriber.head(), None);
-    subscriber.apply(Frame::Ready { head: 2 }).unwrap();
-    subscriber.apply(Frame::Resync).unwrap();
-    assert!(!subscriber.is_live());
-    subscriber.apply(put(1, b"a")).unwrap();
-    assert_eq!(subscriber.get(b"b"), Some(&b"v"[..]));
-    assert_eq!(subscriber.head(), Some(2));
-    subscriber.apply(Frame::Ready { head: 3 }).unwrap();
-    assert_eq!(subscriber.get(b"b"), None);
-    subscriber.apply(put(4, b"c")).unwrap();
-    assert_eq!(subscriber.len(), 2);
-    subscriber.advance(1).unwrap();
-    subscriber.apply(Frame::Resync).unwrap();
-    subscriber.apply(Frame::Ready { head: 8 }).unwrap();
-    assert!(subscriber.is_empty());
-    assert!(subscriber.is_live());
-    subscriber.apply(put(9, b"x")).unwrap();
-    subscriber
-        .apply(Frame::Delete { key: b"x", seq: 10 })
-        .unwrap();
-    assert!(subscriber.is_empty());
-    assert_eq!(subscriber.head(), Some(10));
-}
-
-#[test]
-fn both_views_expire_while_waiting_for_ready() {
+fn reconnect_reuses_the_full_budget_and_hides_partial_snapshots() {
     let mut slots = [Slot::EMPTY; 2];
-    let mut subscriber = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
-    subscriber.apply(put(1, b"a")).unwrap();
-    subscriber.apply(Frame::Ready { head: 1 }).unwrap();
-    subscriber.advance(1).unwrap();
-    subscriber.apply(Frame::Resync).unwrap();
-    subscriber.apply(put(2, b"b")).unwrap();
-    subscriber.advance(9).unwrap();
-    assert!(subscriber.is_empty());
-    subscriber.apply(Frame::Ready { head: 2 }).unwrap();
-    assert!(subscriber.is_empty());
-}
-
-#[test]
-fn failed_replacement_cannot_be_exposed_and_reconnect_starts_empty() {
-    let mut slots = [Slot::EMPTY; 2];
-    let mut subscriber = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
-    subscriber.apply(put(1, b"a")).unwrap();
-    subscriber.apply(Frame::Ready { head: 1 }).unwrap();
-    subscriber.advance(1).unwrap();
-    subscriber.apply(Frame::Resync).unwrap();
-    subscriber.apply(put(2, b"b")).unwrap();
-    assert_eq!(
-        subscriber.apply(put(3, b"c")),
-        Err(Error::Storage(StorageError::KeysFull))
-    );
-    assert_eq!(
-        subscriber.apply(Frame::Ready { head: 3 }),
-        Err(Error::Disconnected)
-    );
-    assert_eq!(subscriber.get(b"a"), Some(&b"v"[..]));
-    assert_eq!(subscriber.head(), Some(1));
-    drop(subscriber);
-    let mut fresh = Subscriber::new(&mut slots, std::alloc::System, 4, 1).unwrap();
-    fresh.apply(Frame::Ready { head: 0 }).unwrap();
-    assert!(fresh.is_empty());
+    let mut sub = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
+    sub.apply(put(1, b"a")).unwrap();
+    sub.apply(put(2, b"b")).unwrap();
+    assert!(sub.is_empty());
+    assert_eq!(sub.get(b"a"), None);
+    sub.apply(Frame::Ready { head: 2 }).unwrap();
+    assert_eq!(sub.len(), 2);
+    sub.disconnect();
+    assert_eq!(sub.get(b"a"), Some(&b"v"[..]));
+    assert!(!sub.is_live());
+    drop(sub);
+    let mut fresh = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
+    fresh.apply(put(1, b"c")).unwrap();
+    fresh.apply(Frame::Ready { head: 1 }).unwrap();
+    assert_eq!(fresh.get(b"a"), None);
+    assert_eq!(fresh.get(b"c"), Some(&b"v"[..]));
 }
 
 #[test]
 fn live_gap_is_terminal() {
-    let mut slots = [Slot::EMPTY; 2];
+    let mut slots = [Slot::EMPTY; 1];
     let mut subscriber = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
     subscriber.apply(Frame::Ready { head: 1 }).unwrap();
     assert_eq!(
@@ -135,7 +85,7 @@ fn live_gap_is_terminal() {
 
 #[test]
 fn failed_live_put_keeps_the_last_visible_head_and_value() {
-    let mut slots = [Slot::EMPTY; 2];
+    let mut slots = [Slot::EMPTY; 1];
     let mut subscriber = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
     subscriber.apply(put(1, b"a")).unwrap();
     subscriber.apply(Frame::Ready { head: 1 }).unwrap();
@@ -146,58 +96,7 @@ fn failed_live_put_keeps_the_last_visible_head_and_value() {
     assert!(!subscriber.is_live());
     assert_eq!(subscriber.head(), Some(1));
     assert_eq!(subscriber.get(b"a"), Some(&b"v"[..]));
-    assert_eq!(subscriber.apply(Frame::Resync), Err(Error::Disconnected));
-}
-
-#[test]
-fn resync_uses_current_time_and_a_reversed_clock_is_retryable() {
-    let mut slots = [Slot::EMPTY; 2];
-    let mut client = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
-    client.apply(put(1, b"a")).unwrap();
-    client.apply(Frame::Ready { head: 1 }).unwrap();
-    client.advance(9).unwrap();
-    client.apply(Frame::Resync).unwrap();
-    // The spare log was idle at time zero. An already expired put must
-    // leave its only slot free even before the next advance.
-    client.apply(put(1, b"a")).unwrap();
-    client
-        .apply(Frame::Put(Entry {
-            seq: 2,
-            key: b"b",
-            value: b"",
-            expires_at: 10,
-        }))
-        .unwrap();
-    assert_eq!(client.advance(8), Err(StorageError::TimeReversed));
-    assert_eq!(client.head(), Some(1));
-    assert!(client.is_empty());
-    client.apply(Frame::Ready { head: 2 }).unwrap();
-    assert_eq!(client.get(b"b"), Some(&b""[..]));
-    client.advance(10).unwrap();
-    assert!(client.is_empty());
-}
-
-#[test]
-fn failed_resync_at_sequence_limit_preserves_the_expiring_view() {
-    let mut slots = [Slot::EMPTY; 2];
-    let mut client = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
-    client.apply(Frame::Ready { head: u64::MAX - 1 }).unwrap();
-    client.apply(put(u64::MAX, b"a")).unwrap();
-    client.apply(Frame::Resync).unwrap();
-    client.apply(put(1, b"b")).unwrap();
-    assert_eq!(
-        client.apply(Frame::Ready { head: u64::MAX - 1 }),
-        Err(Error::Protocol(WireError::OutOfOrder))
-    );
-    assert_eq!(
-        client.apply(Frame::Ready { head: u64::MAX }),
-        Err(Error::Disconnected)
-    );
-    assert_eq!(client.get(b"a"), Some(&b"v"[..]));
-    assert_eq!(client.get(b"b"), None);
-    client.advance(9).unwrap();
-    assert!(client.is_empty());
-    assert_eq!(client.head(), Some(u64::MAX));
+    assert_eq!(subscriber.apply(put(2, b"a")), Err(Error::Disconnected));
 }
 
 #[test]

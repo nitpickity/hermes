@@ -126,7 +126,6 @@ impl Session {
         while let Some((frame, rest)) = Frame::decode(input).unwrap() {
             self.validator.accept(frame).unwrap();
             match frame {
-                Frame::Resync => panic!("a topic never initiates transport recovery"),
                 Frame::Ready { head } => {
                     stats.last_ready = Some(head);
                     match self.mode {

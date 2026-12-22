@@ -28,10 +28,9 @@ Reader       A=2   B=3   Ready(3)  →  delete A   B=4
 - **`Ready(N)` marks a complete view through sequence N.** The next live
   mutation must be `N + 1`. A reader can still have newer updates waiting
   when it receives `Ready`.
-- **Readers never silently skip a gap.** On `Resync`, the client keeps the
-  last complete view readable while building a replacement privately. It
-  swaps views at the next `Ready`. If recovery fails, reconnect with an
-  empty subscriber.
+- **Readers never silently skip a gap.** A slow reader can catch
+  up from retained history. If required bytes are lost the broker closes
+  the stream. Reconnect with an empty subscriber to load a snapshot.
 - **Expiry uses absolute Unix deadlines.** The host advances time even when
   idle. Expiry sends no message. Readers with different clocks can disagree
   about which values are still live.
@@ -45,7 +44,7 @@ outcome unknown. Restarting the Linux server loses the topic.
 |---|---|---|
 | [hermes-core](hermes-core/README.md) | Bounded storage, expiry, ordered subscriptions and wire format | None |
 | [hermes-client](hermes-client/README.md) | Publisher batches, acknowledgement tracking and subscriber views | `hermes-core` |
-| [hermes-broker](hermes-broker/README.md) | Publisher and subscriber sessions, shared snapshots and recovery | `hermes-core` |
+| [hermes-broker](hermes-broker/README.md) | Publisher and subscriber sessions, shared snapshots and live delivery | `hermes-core` |
 
 The [Linux host](hermes-linux/README.md) adds TCP, allocation, clocks and
 scheduling. Its CLI uses a [fixed jemalloc arena](hermes-linux/README.md#sizing).

@@ -1,6 +1,4 @@
-use hermes_broker::{
-    Error, HEADER, Publisher, Slot, Snapshot, Subscriber, Topic, TopicError, stage,
-};
+use hermes_broker::{Error, HEADER, Publisher, Slot, Snapshot, Subscriber, Topic, TopicError};
 use hermes_core::{Entry, Frame};
 fn put(seq: u64, key: &[u8]) -> Frame<'_> {
     Frame::Put(Entry {
@@ -14,7 +12,7 @@ fn wire(frame: Frame<'_>) -> Vec<u8> {
     frame.encode(&mut [0; HEADER]).unwrap().concat()
 }
 #[test]
-fn staging_across_every_wrap_consumes_only_complete_frames() {
+fn live_chunks_across_every_wrap_preserve_the_byte_stream() {
     const PUT: usize = HEADER + 2;
     const BOTH: usize = PUT + HEADER + 1;
     for rotation in 0..BOTH {
@@ -42,20 +40,21 @@ fn staging_across_every_wrap_consumes_only_complete_frames() {
         for capacity in 0..=BOTH {
             let mut out = vec![0; capacity];
             let mut reader = start;
-            let result = stage(&topic, &mut reader, &mut out);
-            if capacity < PUT {
-                assert!(result.is_err());
+            if capacity == 0 {
+                assert_eq!(
+                    topic.read(&mut reader, &mut out),
+                    Err(TopicError::FrameTooLarge)
+                );
                 assert!(reader == start);
-            } else {
-                let n = result.unwrap();
-                assert_eq!(n, if capacity == BOTH { BOTH } else { PUT });
-                assert_eq!(&out[..n], &expected[..n]);
-                if n < BOTH {
-                    let next = stage(&topic, &mut reader, &mut out).unwrap();
-                    assert_eq!(&out[..next], &expected[n..]);
-                }
-                assert!(!topic.has_pending(&reader).unwrap());
+                continue;
             }
+            let mut received = Vec::new();
+            while topic.has_pending(&reader).unwrap() {
+                let n = topic.read(&mut reader, &mut out).unwrap();
+                assert!(n > 0);
+                received.extend_from_slice(&out[..n]);
+            }
+            assert_eq!(received, expected);
         }
     }
 }
@@ -67,7 +66,7 @@ fn malformed_suffix_and_rejection_keep_the_accepted_prefix_at_every_split() {
     let input = [
         &a[..],
         &b,
-        &wire(Frame::Resync),
+        &wire(Frame::Ready { head: 0 }),
         &wire(Frame::Delete { seq: 0, key: b"a" }),
     ]
     .concat();
@@ -140,66 +139,6 @@ fn invalid_limits_and_progress_have_no_effect() {
 }
 
 #[test]
-fn live_and_worker_recovery_finish_only_the_started_frame_at_every_offset() {
-    let mut slots = [Slot::EMPTY; 2];
-    let mut history = [0; 128];
-    let mut topic = Topic::new(&mut slots, std::alloc::System, 4, &mut history, 0).unwrap();
-    let mut start = Snapshot::new(&topic);
-    let mut bytes = [0; HEADER];
-    start.step(&topic, &mut bytes, 1).unwrap();
-    let image = start.image(&bytes).unwrap();
-    topic.put(b"a", b"v", u64::MAX).unwrap();
-    topic.delete(b"a").unwrap();
-    topic.put(b"b", b"v", u64::MAX).unwrap();
-    let frames = [
-        wire(put(1, b"a")),
-        wire(Frame::Delete { seq: 2, key: b"a" }),
-        wire(put(3, b"b")),
-    ];
-    let batch = frames.concat();
-    let marker = wire(Frame::Resync);
-    let mut offset = 0;
-    for frame in frames {
-        for sent in offset..=offset + frame.len() {
-            let end = if sent == offset {
-                sent
-            } else {
-                offset + frame.len()
-            };
-            let expected = [&batch[sent..end], &marker].concat();
-            let mut reader = Subscriber::new(vec![0; 128]).unwrap();
-            reader.pending(&topic, Some(image)).unwrap();
-            reader.written(HEADER).unwrap();
-            assert_eq!(reader.pending(&topic, None).unwrap(), batch);
-            reader.written(sent).unwrap();
-            reader.resync().unwrap();
-            let worker = Subscriber::recover(vec![0; 128], &batch, sent).unwrap();
-            for mut r in [reader, worker] {
-                assert_eq!(r.rejoin(), Err(Error::InvalidProgress));
-                assert_eq!(r.pending(&topic, None).unwrap(), expected);
-                assert_eq!(r.written(expected.len() + 1), Err(Error::InvalidProgress));
-                for i in 0..expected.len() {
-                    assert_eq!(r.pending(&topic, None).unwrap(), &expected[i..]);
-                    r.written(1).unwrap();
-                }
-                assert!(r.waiting());
-                r.rejoin().unwrap();
-                assert!(r.joining());
-            }
-            if sent > offset {
-                assert!(Subscriber::recover(vec![0; 128], &batch[..end - 1], sent).is_err());
-            }
-        }
-        offset += frame.len();
-    }
-    assert!(Subscriber::recover(vec![0; 128], &batch, usize::MAX).is_err());
-    assert!(matches!(
-        Subscriber::recover(vec![0; HEADER], &batch, 1),
-        Err(Error::InvalidCapacity)
-    ));
-}
-
-#[test]
 fn shared_join_short_writes_lag_and_fresh_recovery() {
     let mut slots = [Slot::EMPTY];
     let mut history = [0; HEADER + 2];
@@ -236,7 +175,10 @@ fn shared_join_short_writes_lag_and_fresh_recovery() {
     topic.put(b"b", b"v", u64::MAX).unwrap();
     // One exact-fit publication still leaves the continuation usable.
     assert_eq!(late.pending(&topic, Some(full)).unwrap(), expected);
-    assert_eq!(early.pending(&topic, None).unwrap(), wire(put(3, b"b")));
+    assert_eq!(
+        early.pending(&topic, None).unwrap(),
+        &wire(put(3, b"b"))[..1]
+    );
     early.written(1).unwrap();
     for _ in 0..2 {
         topic.put(b"b", b"v", u64::MAX).unwrap();
@@ -245,16 +187,11 @@ fn shared_join_short_writes_lag_and_fresh_recovery() {
         late.pending(&topic, Some(full)),
         Err(Error::Topic(TopicError::Lagged))
     );
-    assert_eq!(late.resync(), Err(Error::InvalidProgress));
     assert_eq!(
         early.pending(&topic, None),
         Err(Error::Topic(TopicError::Lagged))
     );
-    early.resync().unwrap();
-    let tail = [&wire(put(3, b"b"))[1..], &wire(Frame::Resync)].concat();
-    assert_eq!(early.pending(&topic, None).unwrap(), tail);
-    early.written(tail.len()).unwrap();
-    early.rejoin().unwrap();
+    let mut early = Subscriber::new(vec![0; 128]).unwrap();
     let mut fresh = Snapshot::new(&topic);
     fresh.step(&topic, &mut bytes, 16).unwrap();
     assert_eq!(
@@ -263,4 +200,38 @@ fn shared_join_short_writes_lag_and_fresh_recovery() {
             .unwrap(),
         [wire(put(5, b"b")), wire(Frame::Ready { head: 5 })].concat()
     );
+}
+
+#[test]
+fn handoff_at_every_byte_preserves_the_stream_through_a_delete() {
+    let mut slots = [Slot::EMPTY];
+    let mut history = [0; HEADER + 2];
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, 0).unwrap();
+    let mut end = topic.subscribe();
+    assert!(matches!(
+        Subscriber::resume(vec![0; HEADER], end, 0),
+        Err(Error::InvalidProgress)
+    ));
+    topic.read(&mut end, &mut [0; HEADER]).unwrap();
+    topic.put(b"k", b"v", u64::MAX).unwrap();
+    let mut batch = [0; HEADER + 2];
+    topic.read(&mut end, &mut batch).unwrap();
+    topic.delete(b"k").unwrap();
+    let delete = wire(Frame::Delete { seq: 2, key: b"k" });
+    assert!(matches!(
+        Subscriber::resume(vec![0; HEADER], end, HEADER + 1),
+        Err(Error::InvalidProgress)
+    ));
+    for sent in 0..=batch.len() {
+        let mut buf = vec![0; batch.len()];
+        let n = batch.len() - sent;
+        buf[..n].copy_from_slice(&batch[sent..]);
+        let mut reader = Subscriber::resume(buf, end, n).unwrap();
+        let mut received = batch[..sent].to_vec();
+        while reader.has_pending(&topic, None).unwrap() {
+            received.push(reader.pending(&topic, None).unwrap()[0]);
+            reader.written(1).unwrap();
+        }
+        assert_eq!(received, [&batch[..], &delete].concat());
+    }
 }

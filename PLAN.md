@@ -21,12 +21,12 @@ have separate budgets.
 - The [topic](hermes-core/TOPIC.md) combines a rolling snapshot, bounded
   replay, a Ready marker and consecutive live updates.
 - The [client](hermes-client/SPEC.md) tracks ordered publisher outcomes
-  and keeps a visible subscriber view while rebuilding a replacement.
+  and exposes one subscriber map after Ready.
 - The [broker](hermes-broker/README.md) manages publisher and subscriber
   sessions independently of sockets and clocks.
 - The [Linux host](hermes-linux/README.md) drives one writer over TCP.
   It supports inline or threaded outbound workers, shared snapshot
-  delivery, in-stream recovery and bounded shutdown draining.
+  delivery, catch-up from retained history and bounded shutdown draining.
 
 ## Optional persistence
 

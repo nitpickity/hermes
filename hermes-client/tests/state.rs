@@ -58,20 +58,12 @@ impl Model {
         };
         match (&mut self.state, frame) {
             (State::Disconnected, _) => return Err(Error::Disconnected),
-            (State::Live, Frame::Resync) => {
-                self.state = State::Loading {
-                    last: 0,
-                    pending: View::new(),
-                };
-            }
-            (State::Loading { last, pending }, Frame::Ready { head })
-                if head >= *last && Some(head) >= self.head =>
-            {
+            (State::Loading { last, pending }, Frame::Ready { head }) if head >= *last => {
                 self.visible = std::mem::take(pending);
                 self.head = Some(head);
                 self.state = State::Live;
             }
-            (_, Frame::Ready { .. } | Frame::Resync) => return Err(invalid),
+            (_, Frame::Ready { .. }) => return Err(invalid),
             (State::Loading { last, pending }, _) if seq > *last => {
                 update(pending, frame, self.now)?;
                 *last = seq;
@@ -132,7 +124,7 @@ fn every_five_step_trace_matches_the_model() {
         Apply(Frame::Ready { head: 0 }),
         Apply(Frame::Ready { head: 1 }),
         Apply(Frame::Ready { head: 2 }),
-        Apply(Frame::Resync),
+        Apply(Frame::Ready { head: u64::MAX }),
         Advance(1),
         Advance(2),
         Disconnect,
@@ -152,8 +144,8 @@ fn every_five_step_trace_matches_the_model() {
             head: None,
             now: 0,
         };
-        let mut slots = [Slot::EMPTY; 2];
-        let mut client = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
+        let mut slots = [Slot::EMPTY; 1];
+        let mut client = Subscriber::new(&mut slots, std::alloc::System, 2, 0).unwrap();
         for action in trace {
             let result = match action {
                 Apply(frame) => client.apply(frame),
@@ -183,21 +175,17 @@ fn every_five_step_trace_matches_the_model() {
 }
 
 #[test]
-fn topic_stream_matches_source_through_resync_and_expiry() {
+fn topic_stream_matches_source_through_reconnect_and_expiry() {
     let mut slots = [Slot::EMPTY; 3];
     let mut history = [0; 3 * (HEADER + 2)];
     let mut topic = Topic::new(&mut slots, std::alloc::System, 6, &mut history, 0).unwrap();
-    let mut slots = [Slot::EMPTY; 6];
-    let mut client = Subscriber::new(&mut slots, std::alloc::System, 12, 0).unwrap();
+    let mut slots = [Slot::EMPTY; 3];
     let mut source = BTreeMap::new();
     let mut head = 0;
     for now in 0..32 {
         topic.advance(now).unwrap();
-        client.advance(now).unwrap();
         source.retain(|_, &mut (_, deadline)| deadline > now);
-        if now != 0 {
-            client.apply(Frame::Resync).unwrap();
-        }
+        let mut client = Subscriber::new(&mut slots, std::alloc::System, 6, now).unwrap();
         let mut subscription = topic.subscribe();
         let mut input = Vec::new();
         // Mutate before Ready, then continue on the same subscription.

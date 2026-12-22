@@ -84,10 +84,8 @@ only A = 4, followed by `Ready(4)`.
 - **Partial writes.** A read advances the subscription. Keep the bytes until
   sent, including across stalls. A chunk can span frames or end inside one.
   Check `has_pending()` during stalls to detect lag without advancing.
-- **Recovery.** On `Lagged`, the host can send `Frame::Resync` after finishing
-  any partial live frame from retained bytes. Follow it with a fresh snapshot.
-  If the host cannot finish the frame or the reader is still joining, close
-  the stream and start a new one. The topic never inserts Resync into history.
+- **Lag.** If the ring has overwritten unread bytes, stop delivery and
+  start a new subscription with an empty view.
 
 ## From snapshot to live changes
 
@@ -119,9 +117,6 @@ Put(A, 1) → Ready(1)    →    Put(A, 2) → Put(A, 3) → Put(A, 4)
   puts and deletes in increasing sequence order. Gaps are allowed until
   `Ready(head)`. Then expose the map and require consecutive updates
   starting at `head + 1`. On an ordering or apply error, discard and restart.
-- **Resync.** Keep the same validator across Resync. Rebuild in an empty private
-  map while continuing to expire the visible map. Swap maps at the next
-  validated Ready. Its head cannot precede the last accepted live sequence.
 - **Visibility.** `Ready` marks the snapshot head. A cached snapshot can
   still have recent changes waiting in history.
 
