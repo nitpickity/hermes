@@ -12,6 +12,31 @@ fn wire(frame: Frame<'_>) -> Vec<u8> {
     frame.encode(&mut [0; HEADER]).unwrap().concat()
 }
 #[test]
+fn a_missing_removal_key_stops_delivery_before_a_reused_slot() {
+    let mut slots = [Slot::EMPTY];
+    let mut refs = [0; 40];
+    let mut keys = [0; 5];
+    let mut topic =
+        Topic::with_history(&mut slots, std::alloc::System, 2, &mut refs, &mut keys, 0).unwrap();
+    topic.put(b"a", b"v", 9).unwrap();
+    let mut storage = [0; HEADER + 2];
+    let mut reader = Subscriber::connecting(&mut storage[..]).unwrap();
+    reader
+        .request()
+        .unwrap()
+        .copy_from_slice(&1u64.to_be_bytes());
+    reader.received(&topic, 8).unwrap();
+    topic.delete(b"a").unwrap();
+    topic.put(b"b", b"v", 9).unwrap();
+    topic.delete(b"b").unwrap();
+    topic.put(b"c", b"v", 9).unwrap();
+    assert_eq!(
+        reader.pending(&topic, None),
+        Err(Error::Topic(TopicError::Lagged))
+    );
+}
+
+#[test]
 fn malformed_suffix_and_rejection_keep_the_accepted_prefix_at_every_split() {
     let a = wire(put(0, b"a"));
     let b = wire(put(0, b"b"));
@@ -184,5 +209,43 @@ fn handoff_at_every_byte_preserves_the_stream_through_a_delete() {
             reader.written(1).unwrap();
         }
         assert_eq!(received, [&batch[..], &delete].concat());
+    }
+}
+
+#[test]
+fn fragmented_subscription_request_never_hands_off_before_ready_is_sent() {
+    let mut slots = [Slot::EMPTY];
+    let mut history = [0; 16];
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, 0).unwrap();
+    topic.put(b"a", b"v", 9).unwrap();
+    for split in 0..8 {
+        for after in [0u64, 1] {
+            let bytes = after.to_be_bytes();
+            let mut reader = Subscriber::connecting(vec![0; HEADER + 2]).unwrap();
+            reader.request().unwrap()[..split].copy_from_slice(&bytes[..split]);
+            reader.received(&topic, split).unwrap();
+            assert!(!reader.joining());
+            assert!(!reader.has_pending(&topic, None).unwrap());
+            assert_eq!(
+                reader.received(&topic, 9 - split),
+                Err(Error::InvalidProgress)
+            );
+            reader.request().unwrap().copy_from_slice(&bytes[split..]);
+            reader.received(&topic, 8 - split).unwrap();
+            assert!(reader.request().is_none());
+            assert_eq!(reader.joining(), after == 0);
+            if after == 0 {
+                continue;
+            }
+            assert!(reader.continuation().is_none());
+            assert_eq!(
+                reader.pending(&topic, None).unwrap(),
+                wire(Frame::Ready { head: 1 })
+            );
+            reader.written(HEADER - 1).unwrap();
+            assert!(reader.continuation().is_none());
+            reader.written(1).unwrap();
+            assert!(reader.continuation().is_some());
+        }
     }
 }

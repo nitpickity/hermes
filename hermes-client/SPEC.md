@@ -10,7 +10,7 @@ and [storage contract](../SPEC.md).
 
 One subscriber follows one source lifetime. Its visible state consists of
 a map, a source sequence called the head, and local time. `get`, `len` and
-`is_empty` observe only that map. `head()` is `None` until the first Ready.
+`is_empty` observe only that map. `head()` is `None` during loading.
 `Some(0)` means a complete view at sequence zero. An empty map alone says
 nothing about readiness.
 
@@ -39,7 +39,7 @@ a mutation. A Put replaces its key, even when its value is empty. An
 already expired Put removes the key. Delete leaves the key absent. An
 absent Delete still advances the source sequence.
 
-- Loading starts with an empty private map. Apply mutations
+- Loading starts with an empty or resumed private map. Apply mutations
   there in strictly increasing positive sequence order. Gaps are legal.
 - Ready is legal only while building a private map. Its head must be at
   least the last private sequence. Expose the map and head together.
@@ -55,7 +55,13 @@ The visible map, head and time are unchanged. Further frames return
 On EOF, a decoding error or a permanent transport failure the host calls
 `disconnect()` or drops the subscriber. Disconnect is idempotent and has
 the same visibility guarantees as a failed frame. The retained view may
-be stale. Reconnect with a new subscriber, which may reuse the slots and allocator.
+be stale. Only a disconnected replica with a nonzero visible head can
+call `resume()`. It returns that sequence and enters Loading, retaining
+the map privately. The next mutation must exceed the returned sequence.
+Ready must be at least that sequence. An invalid resume request returns
+`Protocol(OutOfOrder)` without changing the replica. A failed catch-up
+requires a fresh subscriber. Only reuse a map across connections when
+the host knows the topic lifetime has not changed.
 
 ### Capacity and correctness
 

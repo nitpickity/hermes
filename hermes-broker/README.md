@@ -37,6 +37,13 @@ Serialize mutations and call `topic.advance(unix_seconds)` even when idle.
 
 ### Subscribers
 
+For TCP, start with `Subscriber::connecting(storage)`. While `request()`
+returns a slice, fill it from the socket and report the count through
+`received(&topic, n)`. Close on EOF or error. The request uses eight bytes
+of the frame buffer. Zero enters the shared join below. A nonzero request
+uses an independent cursor and goes directly to step 3 with no image.
+An embedded host can use `Subscriber::new` to start a shared join directly.
+
 1. Begin a shared `Snapshot` and reserve `topic.snapshot_budget()` bytes for it.
    Call `step` with the same growing buffer and a positive work budget until
    ready. Keep the staged prefix intact. A short buffer may need to grow to
@@ -50,7 +57,8 @@ Serialize mutations and call `topic.advance(unix_seconds)` even when idle.
    Ready drains, the subscriber follows the live stream independently.
    Pass `None` for the image when live. The returned bytes borrow no topic
    storage, so a host can publish while a write is in flight.
-4. On `TopicError::Lagged`, close the connection. Start again from an empty view. A stream may end inside a frame.
+4. On `TopicError::Lagged`, close the connection. A failed resume
+   requires a fresh snapshot. A stream may end inside a frame.
 
 For shared live delivery, `continuation()` gives a cursor after all staged
 bytes drain. A worker can take over at that boundary. Copy live bytes

@@ -45,7 +45,7 @@ fn watch(key: &str, address: &str) -> io::Result<()> {
         Subscriber::new(&mut slots, std::alloc::System, 64 << 20, 0).map_err(invalid)?;
     let socket = TcpStream::connect(address)?;
     socket.set_read_timeout(Some(Duration::from_secs(1)))?;
-    let mut reader = Reader::new(socket);
+    let mut reader = Reader::start(socket, 0)?;
     let mut previous = None;
     loop {
         // The reader advances expiry even on an idle timeout.

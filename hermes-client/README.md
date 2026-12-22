@@ -100,16 +100,31 @@ the outcome unknown. Idle publisher connections time out after 60 seconds.
 
 ## Subscribe
 
-1. Connect and keep both halves of the socket open. Send no data.
-2. Apply puts and deletes to an empty private map. Sequences increase
-   strictly and may have gaps. An expired put removes the previous value.
+1. Connect and send exactly one **eight-byte unsigned big-endian sequence**.
+   Keep both halves open. There is no request header or further client input.
+   - Send zero for a full snapshot into an empty subscriber.
+   - To resume an intact disconnected subscriber from the **same topic
+     lifetime**, send `subscriber.resume()?.to_be_bytes()`. This reuses the
+     map and hides it until the next Ready. A source restart can reuse the
+     same numbers. Send zero whenever source identity is uncertain.
+2. Apply puts and deletes to the private map. Sequences increase strictly
+   above the request and may have gaps. An expired put removes the previous value.
 3. At `Ready(head)`, expose the map. A cached snapshot may have newer
    changes waiting in history. Live sequences also increase strictly
    and may skip superseded values.
-4. Advance local time even when idle. Expire values locally.
+4. Advance local time even when idle. Expire values locally. A put may
+   expire while its bytes are in flight. Apply it at the time the complete
+   frame arrives so it still clears any older value.
 5. On EOF or a decoding or transport failure, call `disconnect()` if you
    keep the subscriber. Its last view remains readable and may be stale.
-   Reconnect with a new subscriber. You can reuse the same slots and allocator.
+   Discard partial frame bytes. If a resume ends before Ready, reconnect
+   with zero and a new subscriber. You can reuse the slots and allocator.
+
+An up-to-date replica receives Ready immediately. Even after ring wrap,
+the broker can [scan newer values](../hermes-core/TOPIC.md#resume) when
+no removal could be missing. If the sequence is ahead or recovery is
+unsafe, the broker closes the connection without completing the join.
+The example watcher always starts empty.
 
 The writer builds one [shared snapshot](../hermes-core/TOPIC.md#sharing-a-snapshot).
 Each socket drains it independently. The cache can be reused for 30 seconds

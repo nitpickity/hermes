@@ -29,7 +29,9 @@ Reader       A=2   B=3   Ready(3)  →  delete A   B=4
   arrive in increasing order. The writer may skip a value already replaced
   or removed. Readers converge when caught up at the same logical time.
 - **History is bounded.** If the reader loses a required reference or
-  removal key the broker closes the stream. Reconnect with an empty view.
+  removal key the broker closes the stream. [Reconnect](hermes-client/README.md#subscribe)
+  with the last sequence applied to an intact view of the same topic
+  instance, or send zero for a fresh snapshot.
 - **Expiry uses absolute Unix deadlines.** The host advances time even when
   idle. Expiry takes no new sequence. Readers with different clocks can disagree
   about which values are still live.

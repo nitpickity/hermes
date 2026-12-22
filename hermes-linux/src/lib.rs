@@ -184,6 +184,7 @@ struct Subscriber {
 }
 
 impl Subscriber {
+    #[cfg(test)]
     fn new(socket: TcpStream, frame: usize) -> io::Result<Self> {
         let state = hermes_broker::Subscriber::new(buffer(frame)?).map_err(protocol)?;
         Ok(Self {
@@ -191,6 +192,32 @@ impl Subscriber {
             state,
             progress: Instant::now(),
         })
+    }
+
+    fn connecting(socket: TcpStream, frame: usize) -> io::Result<Self> {
+        Ok(Self {
+            socket,
+            state: hermes_broker::Subscriber::connecting(buffer(frame)?).map_err(protocol)?,
+            progress: Instant::now(),
+        })
+    }
+
+    fn read_request(
+        &mut self,
+        topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
+        snapshot: &mut Option<SharedSnapshot>,
+    ) -> io::Result<()> {
+        let input = self.state.request().ok_or(io::ErrorKind::InvalidData)?;
+        let n = self.socket.read(input)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.state.received(topic, n).map_err(protocol)?;
+        self.progress = Instant::now();
+        if self.state.joining() && snapshot.is_none() {
+            *snapshot = Some(SharedSnapshot::new(topic)?);
+        }
+        Ok(())
     }
 
     fn write_resumable(

@@ -10,7 +10,8 @@ fn reconnect_after_rotation_preserves_existing_readers() {
     let subscribers = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = subscribers.local_addr().unwrap();
     let connect = || {
-        let s = TcpStream::connect(address).unwrap();
+        let mut s = TcpStream::connect(address).unwrap();
+        s.write_all(&[0; 8]).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         s
     };
@@ -88,6 +89,8 @@ fn stalled_socket_does_not_hold_up_a_shared_join_or_live_delivery() {
     };
     let mut slow = connect(&subscribers);
     let mut fast = connect(&subscribers);
+    slow.write_all(&[0; 8]).unwrap();
+    fast.write_all(&[0; 8]).unwrap();
     let mut writer = connect(&publishers);
     // Leave the first socket unread for a 16 MiB image and one live mutation.
     const KEYS: usize = 256;
@@ -152,5 +155,111 @@ fn stalled_socket_does_not_hold_up_a_shared_join_or_live_delivery() {
         assert_eq!(tail, live);
         drop(stop);
         server.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn reconnect_replays_only_changes_and_refuses_a_lost_removal() {
+    let incoming = TcpListener::bind("127.0.0.1:0").unwrap();
+    let outgoing = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = outgoing.local_addr().unwrap();
+    let connect = |after: u64| {
+        let mut socket = TcpStream::connect(address).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        for byte in after.to_be_bytes() {
+            socket.write_all(&[byte]).unwrap();
+        }
+        socket
+    };
+    let mut writer = TcpStream::connect(incoming.local_addr().unwrap()).unwrap();
+    writer
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut slots = [Slot::EMPTY; 2];
+    let mut history = [0; 16]; // one reference
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 4, &mut history, now()).unwrap();
+    topic.put(b"a", b"x", u64::MAX).unwrap();
+    topic.put(b"b", b"1", u64::MAX).unwrap();
+    topic.put(b"b", b"2", u64::MAX).unwrap();
+    let mut replica_slots = [Slot::EMPTY; 2];
+    let mut replica =
+        hermes_client::Subscriber::new(&mut replica_slots, std::alloc::System, 4, now()).unwrap();
+    let receive = |socket: &mut TcpStream,
+                   n: usize,
+                   view: &mut hermes_client::Subscriber<'_, std::alloc::System>| {
+        let mut bytes = vec![0; n];
+        socket.read_exact(&mut bytes).unwrap();
+        let (frame, rest) = Frame::decode(&bytes).unwrap().unwrap();
+        assert!(rest.is_empty());
+        view.apply(frame).unwrap();
+    };
+    std::thread::scope(|scope| {
+        let (stop, rx) = std::sync::mpsc::channel::<()>();
+        scope.spawn(move || {
+            serve(incoming, outgoing, &mut topic, || {
+                matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+            })
+            .unwrap()
+        });
+        // A client stuck halfway through the request must not block others.
+        let mut partial = TcpStream::connect(address).unwrap();
+        partial.write_all(&[0; 7]).unwrap();
+        replica
+            .apply(Frame::Put(Entry {
+                seq: 1,
+                key: b"a",
+                value: b"x",
+                expires_at: u64::MAX,
+            }))
+            .unwrap();
+        replica.apply(Frame::Ready { head: 1 }).unwrap();
+        replica.disconnect();
+        let mut resumed = connect(replica.resume().unwrap());
+        receive(&mut resumed, HEADER + 2, &mut replica); // only b@3, even after wrap
+        receive(&mut resumed, HEADER, &mut replica);
+        assert_eq!(replica.head(), Some(3));
+        assert_eq!(replica.get(b"a"), Some(b"x".as_slice()));
+        assert_eq!(replica.get(b"b"), Some(b"2".as_slice()));
+        let mut ack = [1];
+        for frame in [
+            Frame::Delete { seq: 0, key: b"a" },
+            Frame::Put(Entry {
+                seq: 0,
+                key: b"b",
+                value: b"3",
+                expires_at: u64::MAX,
+            }),
+        ] {
+            for part in frame.encode(&mut [0; HEADER]).unwrap() {
+                writer.write_all(part).unwrap();
+            }
+            writer.read_exact(&mut ack).unwrap();
+            assert_eq!(ack, [0]);
+            if matches!(frame, Frame::Delete { .. }) {
+                replica.disconnect();
+                resumed = connect(replica.resume().unwrap());
+                receive(&mut resumed, HEADER + 1, &mut replica);
+                receive(&mut resumed, HEADER, &mut replica);
+                assert_eq!(replica.head(), Some(4));
+                assert_eq!(replica.get(b"a"), None);
+            }
+        }
+        receive(&mut resumed, HEADER + 2, &mut replica);
+        assert_eq!(replica.head(), Some(5));
+        for invalid in [3, 6] {
+            assert_eq!(connect(invalid).read(&mut [0]).unwrap(), 0);
+        }
+        let mut fresh = connect(0);
+        let mut bytes = [0; HEADER * 2 + 2];
+        fresh.read_exact(&mut bytes).unwrap();
+        let (put, rest) = Frame::decode(&bytes).unwrap().unwrap();
+        assert!(matches!(put,Frame::Put(e) if e.seq==5 && e.key==b"b"));
+        assert_eq!(
+            Frame::decode(rest),
+            Ok(Some((Frame::Ready { head: 5 }, &[][..])))
+        );
+        drop(stop);
     });
 }

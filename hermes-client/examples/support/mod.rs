@@ -47,6 +47,11 @@ pub struct Reader {
 }
 
 impl Reader {
+    pub fn start(mut socket: TcpStream, after: u64) -> io::Result<Self> {
+        socket.write_all(&after.to_be_bytes())?;
+        Ok(Self::new(socket))
+    }
+
     pub fn new(socket: TcpStream) -> Self {
         Self {
             socket,

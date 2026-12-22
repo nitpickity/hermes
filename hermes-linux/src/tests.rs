@@ -72,6 +72,7 @@ fn invalid_publishers_leave_acknowledged_data_intact() {
         }
 
         let mut reader = connect(address);
+        reader.write_all(&[0; 8]).unwrap();
         entry.seq = 1;
         read_frame(&mut reader, Frame::Put(entry));
         read_frame(&mut reader, Frame::Ready { head: 1 });
@@ -192,6 +193,7 @@ fn failed_snapshot_reservation_only_rejects_the_new_join() {
         let mut writer = connect(publishers.local_addr().unwrap());
         let addr = subscribers.local_addr().unwrap();
         let mut live = connect(addr);
+        live.write_all(&[0; 8]).unwrap();
         let mut slots = [Slot::EMPTY; 3];
         let mut ring = [0; HEADER + 2];
         let mut topic = Topic::new(&mut slots, std::alloc::System, 6, &mut ring, now()).unwrap();
@@ -229,9 +231,11 @@ fn failed_snapshot_reservation_only_rejects_the_new_join() {
             publish(1, b"a");
             publish(2, b"b"); // Rotate out the cached snapshot's continuation.
             let mut rejected = connect(addr);
+            rejected.write_all(&[0; 8]).unwrap();
             assert_eq!(rejected.read(&mut [0]).unwrap(), 0);
             publish(3, b"c");
             let mut fresh = connect(addr);
+            fresh.write_all(&[0; 8]).unwrap();
             for (seq, key) in [(1, b"a"), (2, b"b"), (3, b"c")] {
                 read_frame(&mut fresh, put(seq, key));
             }

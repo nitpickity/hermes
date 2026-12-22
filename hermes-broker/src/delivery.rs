@@ -76,7 +76,8 @@ pub struct Image<'a> {
 
 enum Position {
     Snapshot(Option<Subscription>),
-    Live(Subscription),
+    Request(usize),
+    Stream(Subscription),
 }
 
 /// One subscriber. Storage holds unsent live bytes. Snapshot bytes are borrowed directly from the shared image.
@@ -98,6 +99,46 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
         })
     }
 
+    /// Begin a TCP subscription. Reuse frame storage for the eight-byte
+    /// request. Only zero needs the host's shared snapshot.
+    pub fn connecting(storage: B) -> Result<Self, Error> {
+        let mut reader = Self::new(storage)?;
+        reader.position = Position::Request(0);
+        Ok(reader)
+    }
+
+    pub fn request(&mut self) -> Option<&mut [u8]> {
+        match self.position {
+            Position::Request(used) => Some(&mut self.storage[used..8]),
+            _ => None,
+        }
+    }
+
+    /// Report bytes filled in request(). Discard this session on error.
+    pub fn received(
+        &mut self,
+        topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
+        count: usize,
+    ) -> Result<(), Error> {
+        let Position::Request(used) = self.position else {
+            return Err(Error::InvalidProgress);
+        };
+        if count > 8 - used {
+            return Err(Error::InvalidProgress);
+        }
+        if used + count < 8 {
+            self.position = Position::Request(used + count);
+            return Ok(());
+        }
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&self.storage[..8]);
+        self.position = match u64::from_be_bytes(bytes) {
+            0 => Position::Snapshot(None),
+            after => Position::Stream(topic.resume(after)?),
+        };
+        Ok(())
+    }
+
     /// Continue the same live stream after a worker handoff. The first
     /// `unsent` bytes in storage must immediately precede `cursor`.
     pub fn resume(storage: B, cursor: Subscription, unsent: usize) -> Result<Self, Error> {
@@ -105,7 +146,7 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
             return Err(Error::InvalidProgress);
         }
         let mut reader = Self::new(storage)?;
-        reader.position = Position::Live(cursor);
+        reader.position = Position::Stream(cursor);
         reader.pending = 0..unsent;
         Ok(reader)
     }
@@ -117,7 +158,9 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
     /// A worker may take over only once all previously staged bytes are sent.
     pub fn continuation(&self) -> Option<Subscription> {
         match self.position {
-            Position::Live(cursor) if self.pending.is_empty() => Some(cursor),
+            Position::Stream(cursor) if cursor.is_ready() && self.pending.is_empty() => {
+                Some(cursor)
+            }
             _ => None,
         }
     }
@@ -128,12 +171,13 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
         snapshot: Option<&Snapshot>,
     ) -> Result<bool, Error> {
         match self.position {
+            Position::Request(_) => Ok(false),
             Position::Snapshot(_) => {
                 let snapshot = snapshot.ok_or(Error::InvalidProgress)?;
                 snapshot.check(topic)?;
                 Ok(self.pending.start < snapshot.used)
             }
-            Position::Live(cursor) => Ok(topic.has_pending(&cursor)? || !self.pending.is_empty()),
+            Position::Stream(cursor) => Ok(topic.has_pending(&cursor)? || !self.pending.is_empty()),
         }
     }
 
@@ -145,6 +189,7 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
         image: Option<Image<'a>>,
     ) -> Result<&'a [u8], Error> {
         match &mut self.position {
+            Position::Request(_) => Err(Error::InvalidProgress),
             Position::Snapshot(next) => {
                 let image = image.ok_or(Error::InvalidProgress)?;
                 topic.has_pending(&image.cursor)?;
@@ -155,7 +200,7 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
                 *next = image.cursor.is_ready().then_some(image.cursor);
                 Ok(&image.bytes[self.pending.clone()])
             }
-            Position::Live(cursor) => {
+            Position::Stream(cursor) => {
                 if self.pending.is_empty() {
                     let n = topic.read(cursor, &mut self.storage)?;
                     self.pending = 0..n;
@@ -176,7 +221,7 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
         if self.pending.is_empty()
             && let Position::Snapshot(Some(cursor)) = self.position
         {
-            self.position = Position::Live(cursor);
+            self.position = Position::Stream(cursor);
             self.pending = 0..0;
         }
         Ok(())

@@ -164,3 +164,28 @@ fn replacement_expiring_mid_frame_suppresses_the_old_value() {
     assert_eq!(client.get(b"k"), None);
     assert!(client.is_live());
 }
+
+#[test]
+fn resume_hides_the_retained_map_and_validates_the_requested_sequence() {
+    let mut slots = [Slot::EMPTY; 2];
+    let mut view = Subscriber::new(&mut slots, std::alloc::System, 4, 0).unwrap();
+    assert!(view.resume().is_err());
+    view.apply(put(1, b"a")).unwrap();
+    view.apply(Frame::Ready { head: 2 }).unwrap();
+    assert!(view.resume().is_err());
+    view.disconnect();
+    assert_eq!(view.resume(), Ok(2));
+    assert_eq!(view.head(), None);
+    assert_eq!(view.get(b"a"), None);
+    view.apply(put(4, b"b")).unwrap();
+    view.apply(Frame::Ready { head: 4 }).unwrap();
+    assert_eq!(view.len(), 2);
+    view.disconnect();
+    assert_eq!(view.resume(), Ok(4));
+    assert_eq!(
+        view.apply(put(4, b"b")),
+        Err(Error::Protocol(WireError::OutOfOrder))
+    );
+    assert!(view.resume().is_err());
+    assert_eq!(view.len(), 0);
+}

@@ -99,7 +99,7 @@ pub enum Error {
     Disconnected,
 }
 
-/// One subscription. Recreate it from empty storage on reconnect or after an apply error.
+/// One replica. Only resume against the same source lifetime.
 pub struct Subscriber<'a, A: Allocator + Copy> {
     view: Log<'a, A>,
     validator: Option<StreamValidator>,
@@ -150,6 +150,19 @@ impl<'a, A: Allocator + Copy> Subscriber<'a, A> {
     /// Stop accepting frames. The last complete view remains readable.
     pub fn disconnect(&mut self) {
         self.validator = None;
+    }
+
+    /// Reuse a disconnected replica for a nonzero resume request. Send the
+    /// returned sequence in big-endian order to the same topic instance.
+    /// Hide the map until Ready. If catch-up fails, rebuild from empty.
+    pub fn resume(&mut self) -> Result<u64, Error> {
+        let after = self
+            .head
+            .filter(|&h| h != 0 && self.validator.is_none())
+            .ok_or(Error::Protocol(WireError::OutOfOrder))?;
+        self.validator = Some(StreamValidator::after(after));
+        self.head = None;
+        Ok(after)
     }
 
     /// Advance expiry even while idle or disconnected.

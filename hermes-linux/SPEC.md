@@ -54,6 +54,15 @@ means success in RAM, with no promise of persistence or subscriber receipt.
 
 ## Delivery
 
+Each subscriber first sends one unsigned big-endian 64-bit sequence.
+Accumulate partial reads in the frame buffer. Zero requests the shared
+snapshot. A positive sequence requests a [catch-up](../hermes-core/TOPIC.md#resume)
+from that point for an intact replica of this topic instance. The caller
+must verify the source lifetime. Close on an invalid sequence, lost history
+that prevents recovery or additional input. A successful join sends one
+Ready even when the reader is already current. Only hand off after Ready
+and all staged data have drained.
+
 For each connection, bytes accepted by the socket form an ordered prefix
 of one subscription. Disconnection can truncate a frame. Sequences increase
 strictly across mutations. Superseded puts can be skipped. Losing a

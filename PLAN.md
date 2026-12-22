@@ -26,7 +26,9 @@ have separate budgets.
   sessions independently of sockets and clocks.
 - The [Linux host](hermes-linux/README.md) drives one writer over TCP.
   It supports inline or threaded outbound workers, shared snapshot
-  delivery, catch-up from retained history and bounded shutdown draining.
+  delivery, sequence-based reconnects and bounded shutdown draining.
+  Reconnects use retained history or a scan of newer live entries when
+  no removal can be missed. Zero requests a full snapshot.
 
 ### Delivery checks
 

@@ -48,7 +48,7 @@ fn main() -> io::Result<()> {
         for (name, slots) in ["Alice", "Bob"].into_iter().zip(&mut stores) {
             let socket = TcpStream::connect(address)?;
             socket.set_read_timeout(timeout)?;
-            let mut reader = Reader::new(socket);
+            let mut reader = Reader::start(socket, 0)?;
             let mut subscriber =
                 Subscriber::new(slots, std::alloc::System, 512, 0).map_err(invalid)?;
             while !subscriber.is_live() {

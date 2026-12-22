@@ -33,9 +33,18 @@ its current batch and the position immediately after that batch. The writer
 sends the suffix and continues from the ring. The reader sees ordered
 updates without repeating the snapshot.
 
-If required bytes have been overwritten, the broker closes the connection.
+If required history has been overwritten, the broker closes the connection.
+A lost removal key is detected during replay. A reconnect that reuses the
+same cached snapshot can hit the same loss until the cache refreshes.
 The [example watcher](../hermes-client/examples/tcp.rs) reports the failure.
-Each connection starts with a snapshot. Subscribers send no resume request.
+On connect, [send one eight-byte big-endian sequence](../hermes-client/README.md#subscribe).
+Zero requests a full snapshot. A nonzero sequence requests changes since
+the last applied update. The client must have retained its view and know
+that the topic instance is unchanged. The protocol carries no instance ID.
+
+The broker uses the ring when possible. Beyond retention it can scan newer
+live values if no removal after the requested sequence could be missed.
+An unsafe resume closes before Ready. Reconnect with zero and empty state.
 
 Size `--ring` for the number of publications during a stall. At 100,000
 updates per second, two seconds need 1,600,000 reference bytes plus
@@ -100,8 +109,8 @@ A publisher with outstanding replies waits for them to drain before another
 read. On malformed input the broker drains replies for the valid prefix
 before closing, provided the connection still permits writes.
 During normal operation publishers time out after 60 seconds without progress. A subscriber
-that stalls for 30 seconds with pending data must
-reconnect and rebuild from an empty view. A completed snapshot may be
+that stalls for 30 seconds sending its request or receiving pending
+data must reconnect. A completed snapshot may be
 reused while its continuation is retained, so a reconnect can see an earlier
 Ready followed by live updates.
 
@@ -137,9 +146,9 @@ of a maximum payload before binding sockets. Startup fails if either the
 arena or that allocation cannot be created. Budget the slot table (80 bytes
 per slot here on x86-64) and external jemalloc metadata separately.
 
-The largest frame must fit the receive buffer. The removal buffer must
-hold the largest possible key plus four bytes. Its payload must
-fit the arena. Each publisher also reserves one reply byte per minimum
+The largest frame must fit the receive buffer and its payload must fit
+the arena. The removal buffer must hold the largest possible key plus
+four bytes. Each publisher also reserves one reply byte per minimum
 frame in its receive buffer. A shared join snapshot can reserve up to
 `live_bytes + (live_keys + 1) × 25 + ring + delete_bytes` bytes at scan start.
 If replay exceeds this budget, the broker closes the affected joins.

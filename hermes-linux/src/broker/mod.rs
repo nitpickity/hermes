@@ -249,7 +249,7 @@ fn serve_with_poll(
                 Ok(pending) => pending,
                 Err(_) => return false,
             };
-            if !pending {
+            if !pending && c.state.request().is_none() {
                 c.progress = Instant::now();
             } else if c.progress.elapsed() > Duration::from_secs(30) {
                 return false;
@@ -300,7 +300,8 @@ fn serve_with_poll(
                     snapshot.as_ref(),
                     limits.budget.min(SNAPSHOT_CHUNK),
                 )),
-                // Subscribers never send bytes. Input, hangup or error ends the stream.
+                Some(READ) => keep(c.read_request(topic, &mut snapshot)),
+                // Unexpected input, hangup or error ends the stream.
                 _ => false,
             }
         });
@@ -349,16 +350,7 @@ fn serve_with_poll(
                 {
                     return;
                 }
-                if snapshot.is_none() {
-                    match SharedSnapshot::new(topic) {
-                        Ok(image) => snapshot = Some(image),
-                        Err(e) => {
-                            let _ = writeln!(io::stderr(), "snapshot unavailable: {e}");
-                            return;
-                        }
-                    }
-                }
-                if let Ok(c) = Subscriber::new(socket, limits.frame) {
+                if let Ok(c) = Subscriber::connecting(socket, limits.frame) {
                     clients.push(c);
                 }
             });
@@ -523,6 +515,8 @@ mod tests {
         let mut slow = connect(&outgoing);
         let mut fast = connect(&outgoing);
         let mut extra_reader = connect(&outgoing);
+        slow.write_all(&[0; 8]).unwrap();
+        fast.write_all(&[0; 8]).unwrap();
         let limits = Limits {
             slots: 1,
             workers,
@@ -691,6 +685,7 @@ mod tests {
         let outgoing = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut writer = TcpStream::connect(incoming.local_addr().unwrap()).unwrap();
         let mut reader = TcpStream::connect(outgoing.local_addr().unwrap()).unwrap();
+        reader.write_all(&[0; 8]).unwrap();
         let mut slots = [Slot::EMPTY];
         let mut ring = [0; HEADER + 2];
         let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut ring, now()).unwrap();
@@ -720,6 +715,10 @@ mod tests {
                 if set.len() == 2 {
                     set[0].ready = READ;
                     set[1].ready = READ;
+                    return Ok(());
+                }
+                if set.len() == 4 && set[2].events == READ {
+                    set[2].ready = READ;
                     return Ok(());
                 }
                 if !sent {
