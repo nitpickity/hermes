@@ -1,11 +1,12 @@
 use super::*;
 use futures_core::Stream;
+use hermes_core::client::{Join, REPLICA_ACK};
 use hermes_core::{Frame, StreamValidator};
 use hermes_transport::Decoder;
 use std::ops::Range;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
-use tokio::io::ReadBuf;
+use tokio::io::{AsyncReadExt, ReadBuf};
 
 /// One owned update. Superseded puts may be skipped. Deadlines are
 /// absolute Unix seconds, including for values already expired on arrival.
@@ -62,7 +63,11 @@ impl Client {
     pub async fn stream_from(&self, after: u64) -> Result<Events, Error> {
         self.validate()?;
         let (socket, _) = self.connect(&self.subscribe).await?;
-        let reader = timeout(self.join_timeout, Reader::join(self, socket, after)).await??;
+        let reader = timeout(
+            self.join_timeout,
+            Reader::join(self, socket, Join::After(after)),
+        )
+        .await??;
         Ok(Events {
             reader: Some(reader),
             validator: StreamValidator::after(after),
@@ -91,6 +96,7 @@ impl Stream for Events {
 
 /// All progress lives here, including when a poll loses a select race.
 pub(super) struct Reader {
+    pub(super) generation: Option<u128>,
     socket: Socket,
     decoder: Decoder,
     bytes: Vec<u8>,
@@ -101,12 +107,21 @@ impl Reader {
     pub(super) async fn join(
         client: &Client,
         mut socket: Socket,
-        after: u64,
+        join: Join,
     ) -> Result<Self, Error> {
         let bytes = buffer(client.frame)?;
         let decoder = client.compression.decoder()?;
-        send(&mut socket, &after.to_be_bytes()).await?;
+        send(&mut socket, join.encode(&mut [0; 9])).await?;
+        let generation = if join == Join::Replica {
+            if socket.read_u8().await? != REPLICA_ACK {
+                return Err(Error::Protocol(WireError::InvalidHeader));
+            }
+            Some(socket.read_u128().await?)
+        } else {
+            None
+        };
         Ok(Self {
+            generation,
             socket,
             decoder,
             bytes,

@@ -5,7 +5,7 @@ mod support;
 use hermes_broker::offer_recovery;
 use hermes_core::{
     Slot,
-    client::{Batch, Subscriber},
+    client::{Batch, Join, Subscriber, offer_prefix},
 };
 use std::{
     alloc::System,
@@ -77,8 +77,18 @@ fn connect(addr: SocketAddr) -> TcpStream {
     socket
 }
 
-fn snapshot(addr: SocketAddr, sub: &mut Subscriber<'_, System>) -> Reader {
-    let mut reader = Reader::start(connect(addr), 0).unwrap();
+fn volunteer(addr: SocketAddr) -> (TcpStream, u128) {
+    let mut socket = connect(addr);
+    socket.write_all(Join::Replica.encode(&mut [0; 9])).unwrap();
+    let mut tag = [0];
+    socket.read_exact(&mut tag).unwrap();
+    assert_eq!(tag, [b'R']);
+    let mut generation = [0; 16];
+    socket.read_exact(&mut generation).unwrap();
+    (socket, u128::from_be_bytes(generation))
+}
+
+fn snapshot(mut reader: Reader, sub: &mut Subscriber<'_, System>) -> Reader {
     while !sub.is_live() {
         reader.read(sub).unwrap();
     }
@@ -89,7 +99,6 @@ fn snapshot(addr: SocketAddr, sub: &mut Subscriber<'_, System>) -> Reader {
 fn the_more_people_remember_me_the_harder_i_am_to_kill() {
     let mut old = Broker::start(&[]);
     let (publish_addr, subscribe, gen_id) = old.addresses();
-    let generation = u128::from_str_radix(&gen_id, 16).unwrap();
     let mut writer = connect(publish_addr);
     let mut bytes = [0; 256];
     let mut batch = Batch::new(&mut bytes);
@@ -100,9 +109,13 @@ fn the_more_people_remember_me_the_harder_i_am_to_kill() {
     let mut b = [Slot::EMPTY; 8];
     let mut alice = Subscriber::new(&mut a, System, 256, 0).unwrap();
     let mut bob = Subscriber::new(&mut b, System, 256, 0).unwrap();
-    drop(snapshot(subscribe, &mut alice));
+    let (a, alice_id) = volunteer(subscribe);
+    drop(snapshot(Reader::new(a), &mut alice));
     alice.disconnect();
-    let mut reader = snapshot(subscribe, &mut bob);
+    let (b, generation) = volunteer(subscribe);
+    assert_eq!(alice_id, generation);
+    assert_eq!(format!("{generation:032x}"), gen_id);
+    let mut reader = snapshot(Reader::new(b), &mut bob);
     let mut batch = Batch::new(&mut bytes);
     batch.put(b"song", b"still singing", u64::MAX).unwrap();
     batch.delete(b"gone").unwrap();
@@ -116,6 +129,8 @@ fn the_more_people_remember_me_the_harder_i_am_to_kill() {
     println!("Broker killed. Alice remembers sequence 2. Bob remembers 4.");
 
     let mut new = Broker::start(&[
+        "--subscribe",
+        &subscribe.to_string(),
         "--recover",
         &gen_id,
         "--discovery-ms",
@@ -123,37 +138,32 @@ fn the_more_people_remember_me_the_harder_i_am_to_kill() {
         "--transfer-ms",
         "2000",
     ]);
-    let addr = new
-        .line()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
+    assert_eq!(
+        new.line(),
+        format!("recovering {subscribe} generation {gen_id}")
+    );
+    // Regular reconnects cannot occupy the bounded donor slots for the full window.
+    rejects_request(subscribe, Join::After(0).encode(&mut [0; 9]));
+    rejects_request(subscribe, Join::Replica.encode(&mut [0; 9]));
     // A donor from another lifetime and a truncated newer offer must not win.
-    let mut broken = None;
-    for (id, head) in [(generation ^ 1, 99u64), (generation, 5)] {
-        let mut peer = connect(addr);
-        peer.write_all(b"HMR1").unwrap();
-        peer.write_all(&id.to_be_bytes()).unwrap();
-        peer.write_all(&head.to_be_bytes()).unwrap();
-        peer.write_all(&1u32.to_be_bytes()).unwrap();
-        if id == generation {
-            // Complete one put but disconnect before Ready.
-            let mut frame = [0; 128];
-            let mut batch = Batch::new(&mut frame);
-            batch.put(b"partial", b"never visible", u64::MAX).unwrap();
-            let n = batch.finish().0.len();
-            frame[1..9].copy_from_slice(&1u64.to_be_bytes());
-            peer.write_all(&frame[..n]).unwrap();
-            peer.shutdown(std::net::Shutdown::Write).unwrap();
-            broken = Some(peer);
-        }
-    }
+    rejects_request(subscribe, &offer_prefix(generation ^ 1));
+    let mut broken = connect(subscribe);
+    broken.write_all(&offer_prefix(generation)).unwrap();
+    broken.write_all(&5u64.to_be_bytes()).unwrap();
+    broken.write_all(&1u32.to_be_bytes()).unwrap();
+    // Complete one put but disconnect before Ready.
+    let mut frame = [0; 128];
+    let mut batch = Batch::new(&mut frame);
+    batch.put(b"partial", b"never visible", u64::MAX).unwrap();
+    let n = batch.finish().0.len();
+    frame[1..9].copy_from_slice(&1u64.to_be_bytes());
+    broken.write_all(&frame[..n]).unwrap();
+    broken.shutdown(std::net::Shutdown::Write).unwrap();
     std::thread::scope(|scope| {
-        let older = scope
-            .spawn(move || offer_recovery(connect(addr), generation, &alice.recovery().unwrap()));
-        offer_recovery(connect(addr), generation, &bob.recovery().unwrap()).unwrap();
+        let older = scope.spawn(move || {
+            offer_recovery(connect(subscribe), alice_id, &alice.recovery().unwrap())
+        });
+        offer_recovery(connect(subscribe), generation, &bob.recovery().unwrap()).unwrap();
         assert!(older.join().unwrap().is_err());
     });
     assert!(
@@ -165,7 +175,7 @@ fn the_more_people_remember_me_the_harder_i_am_to_kill() {
     assert_ne!(new_id, gen_id);
     let mut c = [Slot::EMPTY; 8];
     let mut carol = Subscriber::new(&mut c, System, 256, 0).unwrap();
-    let mut reader = snapshot(subscribe, &mut carol);
+    let mut reader = snapshot(Reader::start(connect(subscribe), 0).unwrap(), &mut carol);
     drop(broken);
     assert_eq!(carol.head(), Some(1));
     assert_eq!(carol.get(b"partial"), None);
@@ -182,6 +192,35 @@ fn the_more_people_remember_me_the_harder_i_am_to_kill() {
 }
 
 #[test]
+fn first_start_serves_an_empty_topic_without_any_donors() {
+    let mut broker = Broker::start(&["--budget", "1"]);
+    let (publish_addr, subscribe, id) = broker.addresses();
+    // A one-byte write budget splits both the greeting and Ready.
+    let (mut replica, generation) = volunteer(subscribe);
+    assert_eq!(format!("{generation:032x}"), id);
+    let mut ready = [0; hermes_core::HEADER];
+    replica.read_exact(&mut ready).unwrap();
+    assert_eq!(
+        hermes_core::Frame::decode(&ready).unwrap(),
+        Some((hermes_core::Frame::Ready { head: 0 }, &[][..]))
+    );
+    let mut slots = [Slot::EMPTY; 8];
+    let mut sub = Subscriber::new(&mut slots, System, 256, 0).unwrap();
+    let mut reader = snapshot(Reader::start(connect(subscribe), 0).unwrap(), &mut sub);
+    assert_eq!(sub.head(), Some(0));
+    // A live broker must never select a donor, even on an empty topic.
+    rejects_request(subscribe, &offer_prefix(generation));
+    let mut bytes = [0; 128];
+    let mut batch = Batch::new(&mut bytes);
+    batch.put(b"first", b"value", u64::MAX).unwrap();
+    publish(&mut connect(publish_addr), batch).unwrap();
+    while sub.head() != Some(1) {
+        reader.read(&mut sub).unwrap();
+    }
+    assert_eq!(sub.get(b"first"), Some(&b"value"[..]));
+}
+
+#[test]
 fn no_donor_never_starts_an_empty_broker() {
     let mut broker = Broker::start(&["--recover", "a", "--discovery-ms", "20"]);
     assert!(broker.line().starts_with("recovering "));
@@ -193,7 +232,7 @@ use hermes_client::{Client, Event, Phase, Replica};
 use tokio::time::{sleep, timeout};
 use tokio_stream::StreamExt;
 
-// One certificate and one policy for all three sockets. Each test process
+// One certificate and one policy for both listeners. Each test process
 // owns its temporary files and both broker children.
 #[cfg(feature = "tls")]
 struct Certificates(std::path::PathBuf);
@@ -239,7 +278,7 @@ fn tls_configuration_fails_before_listening() {
     assert!(Client::builder().tls("bad name", chain.as_bytes()).is_err());
 }
 
-fn rejects_plaintext(addr: SocketAddr, bytes: &[u8]) {
+fn rejects_request(addr: SocketAddr, bytes: &[u8]) {
     let mut socket = connect(addr);
     socket.write_all(bytes).unwrap();
     let result = socket.read(&mut [0]);
@@ -319,8 +358,8 @@ async fn restore_client(tls: bool, zstd: bool) {
         } else {
             data
         };
-        rejects_plaintext(publish_addr, data);
-        rejects_plaintext(subscribe_addr, &[0; 8]);
+        rejects_request(publish_addr, data);
+        rejects_request(subscribe_addr, &[0; 8]);
         #[cfg(feature = "tls")]
         {
             for name in ["localhost", "different.invalid"] {
@@ -344,7 +383,7 @@ async fn restore_client(tls: bool, zstd: bool) {
         }
     }
     if zstd && !tls {
-        rejects_plaintext(publish_addr, b"not a zstd stream");
+        rejects_request(publish_addr, b"not a zstd stream");
         #[cfg(feature = "zstd")]
         {
             // The declared value exceeds --frame after decompression. No body follows.
@@ -352,7 +391,7 @@ async fn restore_client(tls: bool, zstd: bool) {
             header[0] = 1;
             header[21..].copy_from_slice(&65536u32.to_be_bytes());
             let mut encoder = hermes_transport::Compression::Zstd.encoder().unwrap();
-            rejects_plaintext(publish_addr, encoder.encode(&header).unwrap());
+            rejects_request(publish_addr, encoder.encode(&header).unwrap());
         }
         assert!(
             Client::new(publish_addr, subscribe_addr)
@@ -364,8 +403,6 @@ async fn restore_client(tls: bool, zstd: bool) {
                 .is_err()
         );
     }
-    let recovery = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = recovery.local_addr().unwrap();
     let mut writer = client.publisher().await.unwrap();
     let mut batch = writer.batch();
     // At the decoded limit, an incompressible frame also exercises encoded
@@ -382,7 +419,7 @@ async fn restore_client(tls: bool, zstd: bool) {
         [hermes_client::Ack::Accepted; 2]
     );
     let state = client
-        .subscribe_with_replica(Replica::new(generation, endpoint))
+        .subscribe_with_replica(Replica::default())
         .await
         .unwrap();
     assert_eq!(state.status().head, Some(2));
@@ -423,37 +460,41 @@ async fn restore_client(tls: bool, zstd: bool) {
     while state.status().head != Some(3) {
         sleep(Duration::from_millis(2)).await;
     }
-    drop(recovery);
     old.0.kill().unwrap();
     old.0.wait().unwrap();
-    let port = endpoint.port().to_string();
     let publish = publish_addr.to_string();
     let subscribe = subscribe_addr.to_string();
-    flags.extend([
-        "--publish",
-        &publish,
-        "--subscribe",
-        &subscribe,
-        "--recover",
-        &id,
-        "--recovery-port",
-        &port,
-        "--discovery-ms",
-        "500",
-        "--transfer-ms",
-        "2000",
-    ]);
-    let mut new = Broker::start(&flags);
-    assert!(new.line().starts_with("recovering "));
+    let replacement = |generation: &str| {
+        let mut args = flags.clone();
+        args.extend([
+            "--publish",
+            &publish,
+            "--subscribe",
+            &subscribe,
+            "--recover",
+            generation,
+            "--discovery-ms",
+            "500",
+            "--transfer-ms",
+            "2000",
+        ]);
+        let mut broker = Broker::start(&args);
+        assert_eq!(
+            broker.line(),
+            format!("recovering {subscribe_addr} generation {generation}")
+        );
+        broker
+    };
+    let mut new = replacement(&id);
     if tls {
-        let mut offer = [0; 32];
-        offer[..4].copy_from_slice(b"HMR1");
-        offer[4..20].copy_from_slice(&generation.to_be_bytes());
-        offer[20..28].copy_from_slice(&99u64.to_be_bytes());
-        rejects_plaintext(endpoint, &offer);
+        let mut offer = [0; 37];
+        offer[..25].copy_from_slice(&offer_prefix(generation));
+        offer[25..33].copy_from_slice(&99u64.to_be_bytes());
+        rejects_request(subscribe_addr, &offer);
     }
     assert_eq!(new.line(), "restored 1 keys from head 3");
-    assert_ne!(new.addresses().2, id);
+    let (_, _, next_id) = new.addresses();
+    assert_ne!(next_id, id);
     loop {
         let status = state.status();
         if status.phase == Phase::Live && status.head == Some(1) {
@@ -474,6 +515,16 @@ async fn restore_client(tls: bool, zstd: bool) {
         sleep(Duration::from_millis(1)).await;
     }
     assert_eq!(state.get(b"live").unwrap().unwrap(), value);
+    // The same handle must have learned the replacement's generation.
+    new.0.kill().unwrap();
+    new.0.wait().unwrap();
+    let mut third = replacement(&next_id);
+    assert_eq!(third.line(), "restored 2 keys from head 2");
+    assert_ne!(third.addresses().2, next_id);
+    let fresh = client.subscribe().await.unwrap();
+    assert_eq!(fresh.get(b"live").unwrap().unwrap(), value);
+    assert_eq!(fresh.get(b"song").unwrap().unwrap(), value);
+    fresh.close().await.unwrap();
     state.close().await.unwrap();
 }
 
@@ -482,9 +533,11 @@ async fn reads_and_expiry_continue_while_the_selected_transfer_is_blocked() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut old = Broker::start(&["--slots", "300"]);
     let (publish, subscribe, id) = old.addresses();
+    // Proxy a single subscription address across both broker lifetimes.
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = Client::builder()
         .publish_addr(publish)
-        .subscribe_addr(subscribe)
+        .subscribe_addr(proxy.local_addr().unwrap())
         .slots(300)
         .build()
         .unwrap();
@@ -498,17 +551,21 @@ async fn reads_and_expiry_continue_while_the_selected_transfer_is_blocked() {
         .put_until(b"temporary", b"expires", deadline)
         .await
         .unwrap();
-    // Proxy the real recovery listener. Withhold reads after selection until
-    // the sender has exhausted the socket buffers and the key has expired.
-    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = Replica::new(
-        u128::from_str_radix(&id, 16).unwrap(),
-        proxy.local_addr().unwrap(),
-    );
-    let state = client.subscribe_with_replica(config).await.unwrap();
+    let forward = tokio::spawn(async move {
+        let (mut front, _) = proxy.accept().await.unwrap();
+        let mut back = tokio::net::TcpStream::connect(subscribe).await.unwrap();
+        // The broker is killed, so the proxy can see either an EOF or a reset.
+        let _ = tokio::io::copy_bidirectional(&mut front, &mut back).await;
+        proxy
+    });
+    let state = client
+        .subscribe_with_replica(Replica::default())
+        .await
+        .unwrap();
     assert_eq!(state.status().head, Some(257));
     old.0.kill().unwrap();
     old.0.wait().unwrap();
+    let proxy = forward.await.unwrap();
     let mut new = Broker::start(&[
         "--slots",
         "300",
@@ -527,12 +584,13 @@ async fn reads_and_expiry_continue_while_the_selected_transfer_is_blocked() {
     let mut receiver = tokio::net::TcpStream::connect(line.split_whitespace().nth(1).unwrap())
         .await
         .unwrap();
-    let mut offer = [0; 32];
+    let mut offer = [0; 37];
     donor.read_exact(&mut offer).await.unwrap();
-    assert_eq!(&offer[28..], &257u32.to_be_bytes());
+    assert_eq!(&offer[33..], &257u32.to_be_bytes());
     receiver.write_all(&offer).await.unwrap();
     assert_eq!(receiver.read_u8().await.unwrap(), 1);
     donor.write_u8(1).await.unwrap();
+    // Stall the transfer until the sender fills its socket buffers and the key expires.
     for expired in [false, true] {
         if expired {
             while hermes_broker::now() < deadline {

@@ -6,8 +6,8 @@ These are the choices left open by the [client plan](PLAN.md#ergonomic-rust-clie
 
 - The two addresses identify one topic. `Client::new` accepts strings and
   socket addresses and defers validation to connection setup. The builder
-  validates immediately. Both accept hostnames. Recovery requires a numeric
-  loopback address.
+  validates immediately. Both accept hostnames. Recovery reconnects to the
+  configured subscription address, including a fresh hostname lookup.
 - `put` uses `u64::MAX`. `put_until` takes absolute Unix seconds, including
   past deadlines. A single rejection is an error. Batches return ordered
   `Ack` values because rejections are independent. Once sending starts, we
@@ -34,12 +34,23 @@ These are the choices left open by the [client plan](PLAN.md#ergonomic-rust-clie
   view lock. Confirmation needs external evidence. Neither TLS identity nor
   a larger head establishes lifetime. Any unfinished replay loses its
   checkpoint. There is no second map during loading.
-- One `Replica` binds only the initial connection. On its first disconnect,
-  an eligible view attempts donation before reconnecting. The binding is
-  consumed even if the donor is ineligible, unselected or fails. The next
-  join always requests zero. Subscribe again with a new generation to rearm.
+- A managed replica volunteers on each subscription. The broker returns
+  its generation on that connection. A usable view must reach Ready before
+  it can offer that generation. After a disconnect it offers before rebuilding,
+  always rejoins from zero and learns the next generation automatically.
   Discovery includes retries and selection. Transfer gets a separate deadline.
   There is no success acknowledgement from the replacement.
+- First start creates an empty topic immediately. An explicit `--recover`
+  requires the previous generation from the operator. With no persistent
+  metadata, lack of offers cannot prove a first start. A failed recovery
+  exits before opening publication. Donor authentication and sealed
+  handover remain separate work. Restrict access to trusted participants.
+- Both phases reuse the subscription listener. Consumers never publish
+  addresses or contact one another. The all-ones checkpoint introduces a
+  one-byte tag. Ordinary joins retain their original bytes except at
+  `u64::MAX`, which now needs tag 0. Replica joins use tag 1 and recovery
+  offers use tag 2. Upgrade the broker and donors together. The former
+  separate port and `HMR1` offers are retired.
 - A live gap is legal but blocks export. For example, a cached Ready(0) could
   be followed by Delete(2) after Put(1) was superseded. Even an empty local
   map cannot certify that no survivor was skipped. A complete Ready(2) with

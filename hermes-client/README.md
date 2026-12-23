@@ -90,23 +90,36 @@ If replay ends before Ready, the next request starts from zero.
 
 ## Offer a replica
 
-Only `subscribe_with_replica(Replica::new(generation, loopback_addr))`
-enables a [recovery offer](../hermes-broker/README.md#consumer-assisted-recovery).
-Run the [replica example](examples/replica.rs) with the original broker's
-generation **before** running the managed example. Wait for head 2, stop
-the broker and start its replacement within the example's 30-second window.
+Opt in when subscribing. Ordinary subscriptions and raw streams never
+offer data for [recovery](../hermes-broker/README.md#consumer-assisted-recovery).
 
-```sh
-cargo run -p hermes-client --example replica -- GENERATION_HEX 7702
-cargo run --release --bin hermes-broker -- --recover GENERATION_HEX --recovery-port 7702
+```rust
+use hermes_client::Replica;
+
+let state = client.subscribe_with_replica(Replica::default()).await?;
 ```
 
-Use a trusted local machine. The generation identifies a lifetime. It
-provides no authentication. Only a consistent nonzero view can donate,
-including an empty one. Any live gap blocks donation until another Ready. The client
-offers once, keeps reads available during discovery and transfer, then
-rejoins from zero. Bind a new subscription to the new generation before
-donating again. This is best effort. Writes beyond the donor head may be lost.
+The client learns the generation from the broker on every join. On a
+disconnect it reconnects to the configured subscription service, offers
+a consistent nonzero view and waits for selection. A view with zero keys
+can qualify. A gap in live sequences blocks donation until the next Ready.
+Local reads remain available during the offer and transfer. The defaults
+allow five seconds to connect and be selected and 30 seconds to transfer.
+Replicas always rejoin with a fresh snapshot, even with `resume_if` set.
+
+To try it, start a fresh broker, run the [replica example](examples/replica.rs)
+and then run the managed example. Wait for head 2. Stop the broker and start
+its replacement within the example's 30-second discovery window. Only the
+replacement needs the generation printed by the original broker.
+
+```sh
+cargo run -p hermes-client --example replica
+cargo run --release --bin hermes-broker -- --recover GENERATION_HEX
+```
+
+Use a trusted service and trusted consumers. A generation identifies a
+lifetime but provides no authentication. Recovery is best effort. Writes
+beyond the donor head may be lost.
 
 ## Configuration and limits
 

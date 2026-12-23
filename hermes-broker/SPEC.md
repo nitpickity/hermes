@@ -21,15 +21,20 @@ the command and preserves the existing entry and stream.
 
 ## Recovery before publication
 
-The CLI creates a fresh 128-bit generation for every invocation. When
-`--recover` specifies the previous generation, collect at most
-`--subscribers` simultaneous offers on a separate loopback listener.
-Neither normal listener opens until a complete import succeeds.
+The CLI creates a fresh 128-bit generation for every invocation. Without
+`--recover`, start empty immediately. With `--recover GENERATION_HEX`, bind
+the subscription listener and collect at most `--subscribers` simultaneous
+offers for that previous generation. Reject ordinary and replica joins
+during discovery. After a successful import reuse the same listener for
+subscriptions and open publication. If no complete import succeeds, exit
+with an error. Never infer a first start from a lack of donors.
 
-Each offer is 32 bytes. The ASCII prefix `HMR1` precedes a big-endian
-generation (u128), source head (u64) and entry count (u32). Require a
-matching generation, a positive head and a count within both head and
-slot limits. Try higher heads first. The selected donor receives byte 1.
+An offer is 37 bytes. It starts with the extended request tag 2 described
+below, followed by a big-endian generation (u128), source head (u64) and
+entry count (u32). Require a matching generation, a positive head and a
+count within both head and slot limits. Try higher heads first. The selected
+donor receives byte 1 before sending its snapshot. The generation does
+not authenticate a donor. Recovery requires trusted participants.
 
 Read exactly the declared number of unique Put frames with dense ordinals
 starting at one and positive absolute deadlines, followed by Ready at the
@@ -74,14 +79,24 @@ means success in RAM, with no promise of persistence or subscriber receipt.
 
 ## Delivery
 
-Each subscriber first sends one unsigned big-endian 64-bit sequence.
+Each subscriber first sends an unsigned big-endian 64-bit checkpoint.
 Accumulate partial reads in the frame buffer. Zero requests the shared
-snapshot. A positive sequence requests a [catch-up](../hermes-core/TOPIC.md#resume)
-from that point for an intact replica of this topic instance. The caller
-must verify the source lifetime. Close on an invalid sequence, lost history
-that prevents recovery or additional input. A successful join sends one
-Ready even when the reader is already current. Only hand off after Ready
-and all staged data have drained.
+snapshot. A positive checkpoint requests [catch-up](../hermes-core/TOPIC.md#resume)
+for an intact view of this topic instance. The caller must verify the
+source lifetime. A checkpoint of all ones requires one more byte.
+
+| Tag after all ones | Meaning |
+| --- | --- |
+| 0 | Resume at `u64::MAX` |
+| 1 | Volunteer as a replica and request a full snapshot |
+| 2 | Recovery offer, accepted only during startup discovery |
+
+For tag 1, send byte `R` (0x52) and the current big-endian u128 generation
+before any snapshot bytes. Track partial reply writes per connection.
+Ordinary joins receive frames directly. Reject unknown tags, offers during
+normal delivery, invalid checkpoints, insufficient history or additional
+input. A successful join sends one Ready even when the reader is already
+current. Only hand off after Ready and all staged data have drained.
 
 For each connection, decoded bytes accepted by the transport form an ordered prefix
 of one subscription. Disconnection can truncate a frame. Sequences increase
@@ -118,13 +133,14 @@ They do not guarantee that a slow reader will converge under ongoing load.
 
 ## Transport and handoff
 
-The default is the plain TCP protocol. TLS, when enabled, wraps all three
-listeners. The handshake completes before the first application byte.
-Compression applies only to data. Publish commands, subscription frames
-and recovery snapshot frames can be concatenated Zstandard frames.
-Eight-byte joins, acknowledgement bytes, offers and donor selection remain
-uncompressed. Enforce frame limits on decoded Hermes bytes. A malformed
-stream terminates that peer. Earlier accepted publications stand.
+The default is plain TCP. TLS, when enabled, wraps both listeners,
+including recovery on the subscription service. The TLS handshake
+completes before the first application byte. Publish commands, subscription
+frames and recovery snapshots can use concatenated Zstandard frames.
+Join requests, generation replies, acknowledgements, offers and donor
+selection remain uncompressed. Enforce frame limits on decoded Hermes
+bytes. A malformed stream terminates that peer. Earlier accepted
+publications stand.
 
 The writer advances a shared snapshot or live batch cursor only for the
 complete Hermes frames it staged. One independent compression frame covers
@@ -133,7 +149,7 @@ encoded bytes. The continuation always names a logical position.
 
 | Transition | Socket owner | Unsent bytes and next position |
 | --- | --- | --- |
-| Join through Ready | Writer | Offset into a shared image, then the image continuation |
+| Join through Ready | Writer | Offset in any generation reply, then the shared image and its continuation |
 | Handoff | Worker FIFO | A join ordered before subsequent batches, at their starting cursor |
 | Partial write | Worker | Offset into an immutable batch. TLS owns any accepted but unflushed prefix |
 | Eviction | Return channel | One copy of the exact remaining suffix and the evicted batch's end cursor |
@@ -210,6 +226,10 @@ Run `cargo test --workspace --all-targets` with loopback TCP available.
   final stream after draining. Other tests cover threaded delivery, shared
   batches, full queues, stalls and overrun.
   [TCP tests](tests/broker.rs) cover rotation and shared delivery.
+- [Recovery tests](tests/resurrection.rs) distinguish a first start from
+  missing donors and restore two successive generations with one managed
+  replica. They cover stale offers, truncated transfers and local expiry
+  while the selected donor is blocked.
 
 These are bounded checks and an invariant argument. They do not exhaust
 thread schedules, kernel failures or arbitrary command histories.

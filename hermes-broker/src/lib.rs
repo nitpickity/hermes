@@ -13,6 +13,7 @@ pub use transport::Transport;
 #[cfg(test)]
 use hermes_core::Frame;
 use hermes_core::broker::Action;
+use hermes_core::client::Join;
 use hermes_core::{HEADER, Slot, Subscription, Topic, TopicError};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -32,6 +33,12 @@ fn buffer<T: Default>(len: usize) -> io::Result<Vec<T>> {
     buf.try_reserve_exact(len)?;
     buf.resize_with(len, T::default);
     Ok(buf)
+}
+
+fn new_generation() -> io::Result<u128> {
+    let mut id = [0; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut id)?;
+    Ok(u128::from_be_bytes(id))
 }
 
 /// Whole Unix seconds. Clamp pre-epoch readings to the earliest representable
@@ -262,7 +269,9 @@ impl Subscriber {
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        request.received(topic, n).map_err(protocol)?;
+        if request.received(topic, n).map_err(protocol)? == Some(Join::Replica) {
+            self.socket.replica = Some(0);
+        }
         self.progress = Instant::now();
         if self.state.joining() && snapshot.is_none() {
             *snapshot = Some(SharedSnapshot::new(topic)?);
@@ -349,6 +358,7 @@ pub fn serve_with_transport(
 ) -> io::Result<()> {
     let mut limits = broker::Limits::default();
     limits.transport = transport;
+    limits.generation = new_generation()?;
     broker::serve_ready(incoming, outgoing, topic, &limits, running)
 }
 

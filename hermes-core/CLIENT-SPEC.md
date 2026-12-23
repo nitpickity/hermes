@@ -71,8 +71,11 @@ consistency and consecutive live updates preserve it. Any live gap blocks
 export until another successful Ready, even after further consecutive
 updates. A same-lifetime resume can restore eligibility. Advance local
 expiry before borrowing. A valid snapshot may contain zero entries.
-The host supplies the original generation separately. Transfer ordinals
-and the donor's local storage sequences cannot identify the source head.
+The host retains the generation from the [replica join](CLIENT.md#subscribe).
+Reconnect to the subscription service and send `recovery.offer(generation)`.
+Only after `SELECT_DONOR` send the frozen frames and finish the write side.
+Transfer ordinals and local storage sequences cannot identify the source
+head. Always use a fresh view and generation when rejoining as a replica.
 
 ### Capacity and correctness
 

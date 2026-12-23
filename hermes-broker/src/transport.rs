@@ -64,6 +64,7 @@ impl Transport {
         };
         Ok(Socket {
             tcp,
+            replica: None,
             #[cfg(feature = "tls")]
             tls,
         })
@@ -72,6 +73,9 @@ impl Transport {
 
 pub(crate) struct Socket {
     tcp: TcpStream,
+    /// Willing subscriber and progress through its generation reply.
+    /// The role follows the socket through worker handoffs.
+    pub(crate) replica: Option<usize>,
     #[cfg(feature = "tls")]
     tls: Option<Box<rustls::ServerConnection>>,
 }

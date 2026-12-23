@@ -47,12 +47,11 @@ cargo run --release -p hermes-broker --features tls,zstd -- \
 
 With the embedded host, pass `Transport::default().tls(chain, key)?.zstd()`
 to `serve_with_transport`. The [Tokio client](../hermes-client/README.md#tls-and-zstandard)
-must use the same modes. TLS 1.3 covers publishers, subscribers and the
-temporary loopback recovery listener. The client verifies the certificate
-and server name against configured roots. There is no plaintext fallback
-or client authentication. Only use recovery where local processes are
-trusted. The low-level blocking `offer_recovery` helper speaks plain TCP
-only. Use the Tokio client for either transport feature.
+must use the same modes. TLS 1.3 covers both listeners, including recovery
+on the subscription listener. The client verifies the certificate and
+server name against configured roots. There is no plaintext fallback or
+client authentication. The low-level blocking `offer_recovery` helper
+speaks plain TCP only. Use the Tokio client for either transport feature.
 
 Zstandard wraps Hermes data before TLS. Requests, replies, recovery offers
 and donor selection bypass compression. A publication batch, snapshot
@@ -68,37 +67,46 @@ the default wire format or adds dependencies to Hermes Core.
 
 ## Consumer-assisted recovery
 
-This experimental CLI mode restores a snapshot from a trusted local
-consumer. It provides no durability guarantee. Run the
+On a first start, run the broker normally. It serves an empty topic
+immediately. Record the hexadecimal generation it prints on stderr if
+you intend to recover that lifetime later.
+
+A [managed replica](../hermes-client/README.md#offer-a-replica) volunteers
+when it subscribes. The broker replies with its generation before sending
+the snapshot. Keep the consumer running on a machine that will survive
+the restart. It needs only the usual broker addresses. Consumers never
+listen for incoming connections or exchange addresses.
+
+1. Once the old broker is gone, start its replacement with
+   `--recover GENERATION_HEX` on the same subscription service. Replicas
+   reconnect there and offer eligible views before rebuilding.
+2. The replacement collects offers for 1,000 ms by default
+   (`--discovery-ms`). It closes ordinary joins during collection.
+   Publishing stays closed until recovery succeeds.
+3. It tries matching donors in descending order of applied head, allowing
+   30,000 ms per transfer (`--transfer-ms`). Only a selected donor sends
+   its view. If no complete snapshot arrives the broker exits with an error.
+4. The broker serves a new generation and sequence space. Every reader
+   needs a fresh snapshot. Managed replicas renew their offer capability
+   automatically on this join.
+
+For a low-level plain TCP donor, keep the generation from the
+[replica handshake](../hermes-core/CLIENT.md#subscribe), advance expiry
+after disconnect and call `subscriber.recovery()`. If eligible, connect
+to the subscription service and call
+`hermes_broker::offer_recovery(socket, generation, &view)`. Set socket
+timeouts to cover discovery and possible earlier transfers. The embedded
+`serve` API supports replica subscriptions. Only the CLI collects offers.
+
+Recovery is experimental and can lose writes newer than the chosen view.
+Use it only where the broker and donors are trusted. A generation identifies
+a lifetime. It provides no authentication. A donor can supply false state,
+and an impersonated broker can read donated data. Run the
 [crash test](tests/resurrection.rs) for a complete example.
 
 ```sh
 cargo test -p hermes-broker --test resurrection -- --nocapture
 ```
-
-1. Record the original broker's hexadecimal generation printed on stderr.
-   Bind that identity to the consumer's session out of band. The ordinary
-   TCP handshake carries only a sequence.
-2. Once the old broker is gone, retain disconnected consumers. Advance
-   expiry and call `subscriber.recovery()` before attempting a new join.
-   A missing offer means the view cannot certify a recovery point.
-3. Start the replacement with `--recover GENERATION_HEX`. It prints a
-   temporary IPv4 loopback address. Set `--recovery-port PORT` to choose
-   a fixed port. Default discovery lasts 1,000 ms (`--discovery-ms`).
-4. A [managed replica](../hermes-client/README.md#offer-a-replica) automatically
-   offers on disconnect. For plain TCP you can also call
-   `hermes_broker::offer_recovery(socket, generation, &view)`. Configure
-   socket timeouts to cover discovery and possible earlier transfers.
-   Only selected donors send their views. An unselected offer may see EOF.
-5. The broker tries eligible donors from newest to oldest, with a default
-   30,000 ms transfer deadline per attempt (`--transfer-ms`). It exits
-   with an error if none succeeds. After startup **all readers must join
-   with zero**. The replacement has a new generation and sequence space.
-
-Use only where all local processes are trusted. A generation distinguishes
-broker lifetimes but authenticates neither endpoint. A donor can supply
-false state, and a false receiver can read all donated data. The embedded
-`serve` API never initiates discovery.
 
 ## Slow readers
 
@@ -112,10 +120,10 @@ If required history has been overwritten, the broker closes the connection.
 A lost removal key is detected during replay. A reconnect that reuses the
 same cached snapshot can hit the same loss until the cache refreshes.
 The [example watcher](../hermes-core/examples/tcp.rs) reports the failure.
-On connect, [send one eight-byte big-endian sequence](../hermes-core/CLIENT.md#subscribe).
+On connect, [send a join request](../hermes-core/CLIENT.md#subscribe).
 Zero requests a full snapshot. A nonzero sequence requests changes since
 the last applied update. The client must have retained its view and know
-that the topic instance is unchanged. The protocol carries no instance ID.
+that the topic instance is unchanged. Ordinary joins carry no instance ID.
 
 The broker uses the ring when possible. Beyond retention it can scan newer
 live values if no removal after the requested sequence could be missed.

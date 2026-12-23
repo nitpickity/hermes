@@ -1,6 +1,6 @@
 //! Blocking TCP adapter shared by the standalone client and the broker demo.
 use hermes_core::Frame;
-use hermes_core::client::{Ack, Batch, Subscriber};
+use hermes_core::client::{Ack, Batch, Join, Subscriber};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -48,7 +48,7 @@ pub struct Reader {
 
 impl Reader {
     pub fn start(mut socket: TcpStream, after: u64) -> io::Result<Self> {
-        socket.write_all(&after.to_be_bytes())?;
+        socket.write_all(Join::After(after).encode(&mut [0; 9]))?;
         Ok(Self::new(socket))
     }
 

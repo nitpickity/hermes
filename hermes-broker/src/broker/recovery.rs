@@ -1,14 +1,13 @@
-//! Trusted, startup-only loopback channel. Never accept a donation on a
-//! publisher or subscriber socket. Generations identify lifetimes, not users.
+//! Only a recovering broker accepts offers on the subscription listener.
+//! The generation identifies a lifetime. Donors must be trusted.
 use super::*;
 use hermes_core::{
     Frame, Log,
-    client::{Recovery, SELECT_DONOR},
+    client::{Recovery, SELECT_DONOR, offer_prefix},
 };
-use std::net::{Ipv4Addr, Shutdown};
+use std::net::Shutdown;
 
-const OFFER: usize = 32;
-const MAGIC: &[u8; 4] = b"HMR1";
+const OFFER: usize = 37;
 
 /// Offer a frozen replica to a recovering broker. Use the generation of
 /// the original source. Configure socket timeouts before calling. A successful
@@ -45,15 +44,18 @@ struct Candidate {
 
 impl Candidate {
     fn head(&self) -> u64 {
-        // The fixed offer always contains eight bytes at 20..28.
-        u64::from_be_bytes(self.offer[20..28].try_into().unwrap())
+        let mut head = [0; 8];
+        head.copy_from_slice(&self.offer[25..33]);
+        u64::from_be_bytes(head)
     }
 
     fn count(&self) -> u32 {
-        u32::from_be_bytes(self.offer[28..].try_into().unwrap())
+        let mut count = [0; 4];
+        count.copy_from_slice(&self.offer[33..]);
+        u32::from_be_bytes(count)
     }
 
-    fn collect(&mut self, generation: u128, slots: usize) -> bool {
+    fn collect(&mut self, expected: &[u8; 25], slots: usize) -> bool {
         if self.used == OFFER {
             return true;
         }
@@ -76,10 +78,14 @@ impl Candidate {
                 );
             }
         }
+        // Ordinary subscribers may be reconnecting too. Release their slots
+        // as soon as the prefix differs instead of waiting for a full offer.
+        let n = self.used.min(expected.len());
+        if self.offer[..n] != expected[..n] {
+            return false;
+        }
         self.used < OFFER
-            || (&self.offer[..4] == MAGIC
-                && self.offer[4..20] == generation.to_be_bytes()
-                && self.head() != 0
+            || (self.head() != 0
                 && self.count() as usize <= slots
                 && u64::from(self.count()) <= self.head())
     }
@@ -87,15 +93,14 @@ impl Candidate {
 
 pub(super) struct Discovery {
     pub generation: u128,
-    pub port: u16,
     pub window: Duration,
     pub transfer: Duration,
 }
 
 impl Discovery {
-    fn discover(&self, limits: &Limits) -> io::Result<Vec<Candidate>> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, self.port))?;
+    fn discover(&self, listener: &TcpListener, limits: &Limits) -> io::Result<Vec<Candidate>> {
         listener.set_nonblocking(true)?;
+        let expected = offer_prefix(self.generation);
         let mut peers = Vec::new();
         peers.try_reserve_exact(limits.subscribers)?;
         writeln!(
@@ -133,7 +138,7 @@ impl Discovery {
                     Err(e) => return Err(e),
                 }
             }
-            peers.retain_mut(|peer| peer.collect(self.generation, limits.slots));
+            peers.retain_mut(|peer| peer.collect(&expected, limits.slots));
             if peers.len() == limits.subscribers && peers.iter().all(|p| p.used == OFFER) {
                 break;
             }
@@ -146,11 +151,12 @@ impl Discovery {
 
     pub(super) fn restore<'a, A: core::alloc::Allocator + Copy>(
         &self,
+        listener: &TcpListener,
         limits: &Limits,
         slots: &'a mut [Slot<A>],
         heap: A,
     ) -> io::Result<Log<'a, A>> {
-        let candidates = self.discover(limits)?;
+        let candidates = self.discover(listener, limits)?;
         let mut bytes = buffer(limits.frame)?;
         let mut storage = slots;
         for donor in candidates.into_iter().rev() {

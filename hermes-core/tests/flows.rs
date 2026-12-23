@@ -1,4 +1,5 @@
 use hermes_core::broker::{Action, Error, Output, Publisher, Request, Snapshot, Subscriber};
+use hermes_core::client::{Join, offer_prefix};
 use hermes_core::{Entry, Frame, HEADER, Slot, Topic, TopicError};
 fn send(action: Action<'_>) -> Output<'_> {
     let Action::Send(output) = action else {
@@ -273,6 +274,49 @@ fn fragmented_subscription_request_never_hands_off_before_ready_is_sent() {
             send(reader.poll(&topic, None).unwrap()).written(1).unwrap();
             assert!(reader.continuation().is_some());
         }
+    }
+}
+
+#[test]
+fn extended_joins_are_unambiguous_and_incremental() {
+    let mut slots = [Slot::EMPTY];
+    let mut history = [0; 16];
+    let topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, 0).unwrap();
+    for (tag, result) in [
+        (0, Err(Error::Topic(TopicError::InvalidProgress))),
+        (1, Ok(Some(Join::Replica))),
+        (2, Err(Error::InvalidCommand)),
+        (255, Err(Error::InvalidCommand)),
+    ] {
+        let mut reader = Subscriber::connecting(vec![0; HEADER]).unwrap();
+        for byte in u64::MAX.to_be_bytes() {
+            let mut request = receive(reader.poll(&topic, None).unwrap());
+            request.buffer()[0] = byte;
+            assert_eq!(request.received(&topic, 1), Ok(None));
+        }
+        assert!(reader.is_connecting());
+        let mut request = receive(reader.poll(&topic, None).unwrap());
+        assert_eq!(request.buffer().len(), 1);
+        assert_eq!(request.received(&topic, 2), Err(Error::InvalidProgress));
+        let mut request = receive(reader.poll(&topic, None).unwrap());
+        request.buffer()[0] = tag;
+        assert_eq!(request.received(&topic, 1), result);
+        assert_eq!(reader.joining(), tag == 1);
+        assert!(reader.continuation().is_none());
+    }
+    let mut bytes = [0; 9];
+    assert_eq!(Join::After(0).encode(&mut bytes), &[0; 8]);
+    assert_eq!(
+        Join::After(u64::MAX - 1).encode(&mut bytes),
+        &(u64::MAX - 1).to_be_bytes()
+    );
+    for (tag, request) in [
+        (0, Join::After(u64::MAX).encode(&mut [0; 9])),
+        (1, Join::Replica.encode(&mut [0; 9])),
+        (2, &offer_prefix(42)[..9]),
+    ] {
+        assert_eq!(request[..8], u64::MAX.to_be_bytes());
+        assert_eq!(request[8..], [tag]);
     }
 }
 

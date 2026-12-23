@@ -41,9 +41,10 @@ was already reading can bring the broker back.
 *The more people remember me, the harder I am to kill.*
 
 [Recovery](hermes-broker/README.md#consumer-assisted-recovery) is experimental
-and opt-in, for trusted local processes. Acknowledgements cover RAM only.
-Writes newer than the recovered snapshot can be lost. The default startup
-creates an empty topic. Recovery mode refuses to start without a valid snapshot.
+and opt-in. Trusted consumers volunteer during subscription and reconnect
+to the same broker service to offer a snapshot. Acknowledgements cover RAM
+only. Writes newer than the recovered snapshot can be lost. A first start
+creates an empty topic. Recovery mode requires a valid snapshot.
 
 Run the [crash test](hermes-broker/tests/resurrection.rs) to watch it kill its own
 broker, restore it from a subscriber and serve a new reader.

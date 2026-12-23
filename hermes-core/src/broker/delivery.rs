@@ -1,5 +1,6 @@
 use super::Error;
 use crate::Subscription;
+use crate::client::Join;
 use crate::{HEADER, Topic, TopicError};
 use core::ops::{DerefMut, Range};
 
@@ -126,8 +127,7 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
         })
     }
 
-    /// Begin a TCP subscription. Reuse frame storage for the eight-byte
-    /// request. Only zero needs the host's shared snapshot.
+    /// Begin a TCP subscription. Reuse frame storage for the join request.
     pub fn connecting(storage: B) -> Result<Self, Error> {
         let mut reader = Self::new(storage)?;
         reader.position = Position::Request(0);
@@ -201,10 +201,12 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
     ) -> Result<Action<'a>, Error> {
         let bytes = match &mut self.position {
             Position::Request(used) => {
+                // The initial checkpoint and optional tag both fit in HEADER.
+                let end = if *used == 8 { 9 } else { 8 };
                 return Ok(Action::Receive(Request {
                     used: *used,
                     position: &mut self.position,
-                    bytes: &mut self.storage[..8],
+                    bytes: &mut self.storage[..end],
                 }));
             }
             Position::Snapshot(next) => {
@@ -279,26 +281,27 @@ impl Request<'_> {
         &mut self.bytes[self.used..]
     }
 
-    /// Commit only bytes filled in buffer(). Close the session on resume failure.
+    /// Commit only bytes filled in buffer(). A complete replica join requires
+    /// a generation reply before the snapshot. Close on error.
     pub fn received(
         self,
         topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
         count: usize,
-    ) -> Result<(), Error> {
-        if count > 8 - self.used {
+    ) -> Result<Option<Join>, Error> {
+        if count > self.bytes.len() - self.used {
             return Err(Error::InvalidProgress);
         }
-        if self.used + count < 8 {
-            *self.position = Position::Request(self.used + count);
-            return Ok(());
-        }
-        let mut bytes = [0; 8];
-        bytes.copy_from_slice(self.bytes);
-        *self.position = match u64::from_be_bytes(bytes) {
-            0 => Position::Snapshot(None),
-            after => Position::Stream(topic.resume(after)?),
+        let used = self.used + count;
+        let Some(join) = Join::decode(&self.bytes[..used]).map_err(|_| Error::InvalidCommand)?
+        else {
+            *self.position = Position::Request(used);
+            return Ok(None);
         };
-        Ok(())
+        *self.position = match join {
+            Join::After(0) | Join::Replica => Position::Snapshot(None),
+            Join::After(after) => Position::Stream(topic.resume(after)?),
+        };
+        Ok(Some(join))
     }
 }
 

@@ -51,6 +51,38 @@ async fn join(peer: &TcpListener, after: u64, frames: &[Frame<'_>]) -> TcpStream
     .unwrap()
 }
 
+async fn greet(peer: &TcpListener, generation: Option<u128>, frames: &[Frame<'_>]) -> TcpStream {
+    let Some(generation) = generation else {
+        return join(peer, 0, frames).await;
+    };
+    timeout(WAIT, async {
+        let (mut socket, _) = peer.accept().await.unwrap();
+        assert_eq!(socket.read_u64().await.unwrap(), u64::MAX);
+        assert_eq!(socket.read_u8().await.unwrap(), 1);
+        let mut reply = vec![b'R'];
+        reply.extend(generation.to_be_bytes());
+        reply.extend(wire(frames));
+        socket.write_all(&reply).await.unwrap();
+        socket
+    })
+    .await
+    .unwrap()
+}
+
+async fn offer(peer: &TcpListener, generation: u128, head: u64, count: u32) -> TcpStream {
+    timeout(WAIT, async {
+        let (mut socket, _) = peer.accept().await.unwrap();
+        assert_eq!(socket.read_u64().await.unwrap(), u64::MAX);
+        assert_eq!(socket.read_u8().await.unwrap(), 2);
+        assert_eq!(socket.read_u128().await.unwrap(), generation);
+        assert_eq!(socket.read_u64().await.unwrap(), head);
+        assert_eq!(socket.read_u32().await.unwrap(), count);
+        socket
+    })
+    .await
+    .unwrap()
+}
+
 async fn wait_for(state: &Subscription, phase: Phase, head: Option<u64>) {
     timeout(WAIT, async {
         loop {
@@ -81,8 +113,16 @@ async fn validation_precedes_connect() {
         assert!(matches!(builder.build(), Err(Error::Config(_))));
     }
     let client = client(&peer).build().unwrap();
-    for endpoint in ["127.0.0.1:0", "192.0.2.1:1234"] {
-        let config = Replica::new(0, endpoint.parse().unwrap());
+    for config in [
+        Replica {
+            discovery_timeout: Duration::ZERO,
+            ..Replica::default()
+        },
+        Replica {
+            transfer_timeout: Duration::MAX,
+            ..Replica::default()
+        },
+    ] {
         assert!(matches!(
             client.subscribe_with_replica(config).await,
             Err(Error::Config(_))
@@ -404,6 +444,15 @@ async fn raw_checkpoint_requires_strictly_newer_mutations() {
         Some(Err(Error::Protocol(WireError::OutOfOrder)))
     ));
     assert!(events.next().await.is_none());
+
+    // The final checkpoint still has a representation distinct from a replica.
+    let mut events = client.stream_from(u64::MAX).await.unwrap();
+    let mut peer = join(&peer, u64::MAX, &[Frame::Ready { head: u64::MAX }]).await;
+    assert_eq!(peer.read_u8().await.unwrap(), 0);
+    assert_eq!(
+        events.next().await.unwrap().unwrap(),
+        Event::Ready { head: u64::MAX }
+    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -491,32 +540,56 @@ async fn real_broker_rejection_expiry_and_concurrent_reads() {
 }
 
 #[tokio::test]
-async fn non_donors_skip_recovery_and_donation_needs_an_explicit_new_binding() {
+async fn replica_requires_a_complete_generation_reply_before_the_snapshot() {
     let peer = listener().await;
-    let recovery = listener().await;
     let client = client(&peer).build().unwrap();
-    let config = Replica::new(0x1234, recovery.local_addr().unwrap());
+    for reply in [vec![b'R'; 16], wire(&[Frame::Ready { head: 1 }])] {
+        let (result, ()) = tokio::join!(client.subscribe_with_replica(Replica::default()), async {
+            let (mut socket, _) = peer.accept().await.unwrap();
+            socket.read_exact(&mut [0; 9]).await.unwrap();
+            socket.write_all(&reply).await.unwrap();
+        });
+        if reply[0] == b'R' {
+            assert!(
+                matches!(result, Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::Protocol(WireError::InvalidHeader))
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_eligible_replicas_offer_the_generation_from_the_last_complete_join() {
+    let peer = listener().await;
+    let client = client(&peer).build().unwrap();
     let mut raw = client.stream().await.unwrap();
     drop(join(&peer, 0, &[Frame::Ready { head: 1 }]).await);
     assert_eq!(raw.next().await.unwrap().unwrap(), Event::Ready { head: 1 });
     assert!(matches!(raw.next().await, Some(Err(Error::Disconnected))));
     assert!(raw.next().await.is_none());
     assert!(
-        timeout(Duration::from_millis(15), recovery.accept())
+        timeout(Duration::from_millis(15), peer.accept())
             .await
             .is_err()
     );
-    for mode in ["ordinary", "gap", "empty", "unselected", "failed"] {
-        let init = [Frame::Ready { head: 1 }];
+    for mode in ["ordinary", "gap", "zero", "empty", "unselected", "failed"] {
+        let replica = mode != "ordinary";
+        let init = [Frame::Ready {
+            head: u64::from(mode != "zero"),
+        }];
         let (state, mut s) = tokio::join!(
             async {
-                if mode == "ordinary" {
-                    client.subscribe().await
+                if replica {
+                    client.subscribe_with_replica(Replica::default()).await
                 } else {
-                    client.subscribe_with_replica(config.clone()).await
+                    client.subscribe().await
                 }
             },
-            join(&peer, 0, &init)
+            greet(&peer, replica.then_some(0x1234), &init)
         );
         let state = state.unwrap();
         if mode == "gap" {
@@ -527,13 +600,7 @@ async fn non_donors_skip_recovery_and_donation_needs_an_explicit_new_binding() {
         }
         drop(s);
         if matches!(mode, "empty" | "unselected" | "failed") {
-            let (mut donor, _) = timeout(WAIT, recovery.accept()).await.unwrap().unwrap();
-            let mut offer = [0; 32];
-            donor.read_exact(&mut offer).await.unwrap();
-            assert_eq!(&offer[..4], b"HMR1");
-            assert_eq!(&offer[4..20], &config.generation.to_be_bytes());
-            assert_eq!(&offer[20..28], &1u64.to_be_bytes());
-            assert_eq!(&offer[28..], &[0; 4]);
+            let mut donor = offer(&peer, 0x1234, 1, 0).await;
             assert_eq!(state.read(b"k").unwrap().status.phase, Phase::Donating);
             assert!(
                 timeout(Duration::from_millis(15), donor.read_u8())
@@ -549,13 +616,29 @@ async fn non_donors_skip_recovery_and_donation_needs_an_explicit_new_binding() {
                 donor.write_u8(7).await.unwrap();
             }
         }
-        let s = join(&peer, 0, &[Frame::Ready { head: 2 }]).await;
+        let s = greet(
+            &peer,
+            replica.then_some(0x5678),
+            &[Frame::Ready { head: 2 }],
+        )
+        .await;
         wait_for(&state, Phase::Live, Some(2)).await;
         drop(s);
-        let _s = join(&peer, 0, &[Frame::Ready { head: 3 }]).await;
+        if replica {
+            drop(offer(&peer, 0x5678, 2, 0).await);
+            // A new generation without Ready must never donate a partial map.
+            drop(greet(&peer, Some(0x6789), &[put(1, b"partial", b"value")]).await);
+        }
+        let _s = greet(
+            &peer,
+            replica.then_some(0x9999),
+            &[Frame::Ready { head: 3 }],
+        )
+        .await;
         wait_for(&state, Phase::Live, Some(3)).await;
+        assert_eq!(state.get(b"partial").unwrap(), None);
         assert!(
-            timeout(Duration::from_millis(15), recovery.accept())
+            timeout(Duration::from_millis(15), peer.accept())
                 .await
                 .is_err()
         );
@@ -566,10 +649,11 @@ async fn non_donors_skip_recovery_and_donation_needs_an_explicit_new_binding() {
 #[tokio::test]
 async fn close_interrupts_discovery_and_stalled_rejoin() {
     let peer = listener().await;
-    let recovery = listener().await;
     let client = client(&peer).build().unwrap();
-    let mut config = Replica::new(7, recovery.local_addr().unwrap());
-    config.discovery_timeout = Duration::from_secs(60);
+    let config = Replica {
+        discovery_timeout: Duration::from_secs(60),
+        ..Replica::default()
+    };
     for donate in [true, false] {
         let (state, s) = tokio::join!(
             async {
@@ -579,14 +663,12 @@ async fn close_interrupts_discovery_and_stalled_rejoin() {
                     client.subscribe().await
                 }
             },
-            join(&peer, 0, &[Frame::Ready { head: 1 }])
+            greet(&peer, donate.then_some(7), &[Frame::Ready { head: 1 }])
         );
         let state = state.unwrap();
         drop(s);
         let mut stalled = if donate {
-            let (mut s, _) = timeout(WAIT, recovery.accept()).await.unwrap().unwrap();
-            s.read_exact(&mut [0; 32]).await.unwrap();
-            s
+            offer(&peer, 7, 1, 0).await
         } else {
             join(&peer, 0, &[]).await
         };
@@ -711,26 +793,26 @@ async fn compressed_readers_apply_limits_after_decoding_and_reject_mismatches() 
 #[tokio::test]
 async fn discovery_timeout_unfreezes_and_unselected_donors_rejoin_from_zero() {
     let peer = listener().await;
-    let recovery = listener().await;
     let client = client(&peer)
         .resume_if(|_, _| panic!("cannot assume the original lifetime"))
         .build()
         .unwrap();
-    let mut replica = Replica::new(1, recovery.local_addr().unwrap());
-    replica.discovery_timeout = Duration::from_millis(150);
+    let replica = Replica {
+        discovery_timeout: Duration::from_millis(150),
+        ..Replica::default()
+    };
     let (state, s) = tokio::join!(
         client.subscribe_with_replica(replica),
-        join(&peer, 0, &[Frame::Ready { head: 1 }])
+        greet(&peer, Some(1), &[Frame::Ready { head: 1 }])
     );
     let state = state.unwrap();
     drop(s);
-    let (mut donor, _) = timeout(WAIT, recovery.accept()).await.unwrap().unwrap();
-    donor.read_exact(&mut [0; 32]).await.unwrap();
+    let mut donor = offer(&peer, 1, 1, 0).await;
     assert_eq!(
         timeout(WAIT, donor.read(&mut [0])).await.unwrap().unwrap(),
         0
     );
-    let _fresh = join(&peer, 0, &[Frame::Ready { head: 0 }]).await;
+    let _fresh = greet(&peer, Some(2), &[Frame::Ready { head: 0 }]).await;
     wait_for(&state, Phase::Live, Some(0)).await;
     state.close().await.unwrap();
 }
@@ -831,12 +913,13 @@ fn runtime_shutdown_cannot_leave_a_false_live_status() {
 #[tokio::test]
 async fn stalled_selected_donor_times_out_and_can_rebuild() {
     let peer = listener().await;
-    let recovery = listener().await;
     let client = client(&peer).frame_bytes(65536).slots(256).build().unwrap();
-    let mut replica = Replica::new(7, recovery.local_addr().unwrap());
-    replica.transfer_timeout = Duration::from_millis(100);
+    let replica = Replica {
+        transfer_timeout: Duration::from_millis(100),
+        ..Replica::default()
+    };
     let (state, s) = tokio::join!(client.subscribe_with_replica(replica), async {
-        let mut s = join(&peer, 0, &[]).await;
+        let mut s = greet(&peer, Some(7), &[]).await;
         let data = vec![0; 60000];
         for i in 0..256u64 {
             s.write_all(&wire(&[put(i + 1, &i.to_be_bytes(), &data)]))
@@ -850,11 +933,10 @@ async fn stalled_selected_donor_times_out_and_can_rebuild() {
     });
     let state = state.unwrap();
     drop(s);
-    let (mut stalled, _) = timeout(WAIT, recovery.accept()).await.unwrap().unwrap();
-    stalled.read_exact(&mut [0; 32]).await.unwrap();
+    let mut stalled = offer(&peer, 7, 256, 256).await;
     stalled.write_u8(1).await.unwrap();
     // Never consume the transfer. Rejoining must not depend on the receiver.
-    let mut new = join(&peer, 0, &[]).await;
+    let mut new = greet(&peer, Some(8), &[]).await;
     let status = state.status();
     assert!(matches!(status.cause.as_deref(), Some(Error::Timeout(_))));
     new.write_all(&wire(&[Frame::Ready { head: 0 }]))

@@ -133,7 +133,7 @@ state.close().await?;
 
 - [x] Retry transient transport failures with capped backoff and jitter.
   Make waits cancellable. Surface protocol and configuration errors.
-  Default to a fresh view and sequence zero. The current handshake carries
+  Default to a fresh view and sequence zero. An ordinary join carries
   no generation. A matching address or increasing head proves nothing.
 - [x] Permit `Subscriber::resume()` only with a nonzero retained head and
   caller-confirmed same lifetime for the new connection. Hide the view
@@ -146,11 +146,12 @@ state.close().await?;
 ### 5. Let willing consumers restore a broker
 
 - [x] Offer `client.subscribe_with_replica(config).await?` returning the
-  same managed handle. Require an external generation and trusted loopback
-  recovery endpoint. On disconnect, **offer before resuming or rebuilding**.
+  same managed handle. Volunteer on each join and retain the generation
+  from the broker's reply. On disconnect, **offer before rebuilding**.
+  Reconnect to the subscription service for the offer.
   Advance expiry, check `Subscriber::recovery()` and keep the eligible view
   frozen through a bounded discovery and transfer window.
-  Verify ordinary subscriptions and raw streams never contact recovery.
+  Verify ordinary subscriptions and raw streams never offer their state.
 - [x] Keep local reads available throughout discovery and transfer.
   Check absolute expiry at lookup time without removing entries from
   the frozen view. Keep the advertised count, transfer order, deadlines
@@ -190,17 +191,18 @@ state.close().await?;
   (zstd) support in `hermes-client` and `hermes-broker`. Keep codecs and
   their dependencies outside core. Review the broker dependency tree
   before adopting bindings. Cover publishing, raw and managed subscriptions,
-  and the separate recovery listener.
+  and recovery through the subscription listener.
 - [x] Use one TLS setting per broker and one per client. In TLS mode,
-  require TLS for every connection, including loopback recovery. In
-  plaintext mode, preserve the existing TCP protocol everywhere. Allow
-  no per-endpoint overrides or plaintext fallback. Validate configuration
-  before startup, verify the server certificate and name on every TLS
-  connection, and keep recovery restricted to trusted loopback.
+  require TLS for every connection, including recovery. Both modes use
+  the same protocol. Allow no per-endpoint overrides or plaintext fallback.
+  Validate configuration before startup, verify the server certificate
+  and name on every TLS connection, and use recovery only with trusted
+  participants.
 - [x] Compress outgoing Hermes data before encryption and decompress
-  after decryption. Keep control traffic (join sequence, publisher replies
-  and recovery offers) uncompressed. Finish a zstd frame before waiting
-  for input so sparse updates and single writes make progress.
+  after decryption. Keep control traffic (joins, generation replies,
+  publisher acknowledgements and recovery offers) uncompressed. Finish a
+  zstd frame before waiting for input so sparse updates and single writes
+  make progress.
 - [x] Encode each shared live batch or snapshot chunk once as an independent
   zstd frame. Share the compressed bytes across aligned readers and workers.
   Keep byte offsets and TLS sessions per connection. Decode concatenated
@@ -248,7 +250,7 @@ Repeat with `--features tls` and `--features zstd` to check the individual build
 
 The broker acknowledges changes in RAM. A normal restart starts empty.
 [Consumer recovery](hermes-broker/README.md#consumer-assisted-recovery)
-can restore one trusted local view from an explicitly identified lifetime.
+can restore one trusted view from an explicitly identified lifetime.
 The host can record snapshots, ordered mutations and absolute expiry
 deadlines. Durable commit would require a separate acknowledgement.
 

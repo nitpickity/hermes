@@ -3,35 +3,28 @@ use crate::managed::{Backoff, Shared};
 use hermes_core::client::SELECT_DONOR;
 use tokio::io::AsyncReadExt;
 
-/// Opt-in, one-lifetime recovery offer. Bind the generation out of band to
-/// the initial subscription and use only a trusted loopback receiver.
-/// A new subscription and generation are required to donate again.
+/// Volunteer a managed view for recovery on the subscription service.
+/// Each successful join binds the view to the broker's current generation.
+/// Use only with a trusted broker and trusted donors.
 #[derive(Clone, Debug)]
 pub struct Replica {
-    pub generation: u128,
-    pub endpoint: SocketAddr,
     /// Time to find the broker, offer the view and be selected.
     pub discovery_timeout: Duration,
     /// Time to send the entire selected snapshot, including EOF.
     pub transfer_timeout: Duration,
 }
 
-impl Replica {
-    pub fn new(generation: u128, endpoint: SocketAddr) -> Self {
+impl Default for Replica {
+    fn default() -> Self {
         Self {
-            generation,
-            endpoint,
             discovery_timeout: Duration::from_secs(5),
             transfer_timeout: Duration::from_secs(30),
         }
     }
+}
 
+impl Replica {
     pub(super) fn validate(&self) -> Result<(), Error> {
-        if !self.endpoint.ip().is_loopback() || self.endpoint.port() == 0 {
-            return Err(Error::Config(
-                "recovery requires a loopback address and nonzero port",
-            ));
-        }
         validate_timeout(self.discovery_timeout)?;
         validate_timeout(self.transfer_timeout)
     }
@@ -39,6 +32,7 @@ impl Replica {
     pub(super) async fn offer(
         &self,
         client: &Client,
+        generation: u128,
         shared: &Shared,
         mut bytes: Vec<u8>,
     ) -> Result<(), Error> {
@@ -47,12 +41,11 @@ impl Replica {
             .sub()?
             .recovery()
             .ok_or(Error::Unavailable)?
-            .offer(self.generation);
+            .offer(generation);
         let mut socket = timeout(self.discovery_timeout, async {
             let mut backoff = Backoff::default();
-            let addr = self.endpoint.to_string();
             let mut socket = loop {
-                match client.connect(&addr).await {
+                match client.connect(&client.subscribe).await {
                     Ok((socket, _)) => break socket,
                     Err(e) if e.transient() => backoff.wait().await,
                     Err(e) => return Err(e),

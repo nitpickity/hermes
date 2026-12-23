@@ -9,6 +9,7 @@ use unix::{Interest, READ, WRITE};
 
 pub(super) struct Limits {
     pub(super) transport: Transport,
+    pub(super) generation: u128,
     workers: usize,
     queue: usize,
     slots: usize,
@@ -26,6 +27,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             transport: Transport::default(),
+            generation: 0,
             workers: 1,
             queue: 64,
             slots: 100_000,
@@ -147,7 +149,6 @@ pub fn run() -> io::Result<()> {
     let mut publish = String::from("127.0.0.1:7700");
     let mut subscribe = String::from("127.0.0.1:7701");
     let mut generation = None;
-    let mut recovery_port = None;
     let mut discovery_ms = None;
     let mut transfer_ms = None;
     #[cfg(feature = "tls")]
@@ -166,7 +167,7 @@ pub fn run() -> io::Result<()> {
         if key == "--help" {
             return writeln!(
                 io::stdout(),
-                "hermes-broker [--tls-cert PEM --tls-key PEM] [--zstd] [--publish IP:PORT] [--subscribe IP:PORT] [--slots N] [--arena BYTES] [--ring BYTES] [--delete-bytes BYTES] [--frame BYTES] [--publishers N] [--subscribers N] [--receive BYTES] [--budget BYTES] [--io-workers N] [--io-queue N] [--recover GENERATION_HEX [--recovery-port PORT] [--discovery-ms N] [--transfer-ms N]]"
+                "hermes-broker [--tls-cert PEM --tls-key PEM] [--zstd] [--publish IP:PORT] [--subscribe IP:PORT] [--slots N] [--arena BYTES] [--ring BYTES] [--delete-bytes BYTES] [--frame BYTES] [--publishers N] [--subscribers N] [--receive BYTES] [--budget BYTES] [--io-workers N] [--io-queue N] [--recover GENERATION_HEX [--discovery-ms N] [--transfer-ms N]]"
             );
         }
         let value = args
@@ -186,13 +187,6 @@ pub fn run() -> io::Result<()> {
                 generation = Some(
                     u128::from_str_radix(&value, 16)
                         .map_err(|_| invalid("expected hexadecimal generation"))?,
-                )
-            }
-            "--recovery-port" => {
-                recovery_port = Some(
-                    value
-                        .parse()
-                        .map_err(|_| invalid("invalid recovery port"))?,
                 )
             }
             "--discovery-ms" => {
@@ -222,9 +216,7 @@ pub fn run() -> io::Result<()> {
         }
         _ => return Err(invalid("TLS requires both --tls-cert and --tls-key")),
     }
-    if generation.is_none()
-        && (recovery_port.is_some() || discovery_ms.is_some() || transfer_ms.is_some())
-    {
+    if generation.is_none() && (discovery_ms.is_some() || transfer_ms.is_some()) {
         return Err(invalid("recovery options require --recover"));
     }
     let discovery_ms = discovery_ms.unwrap_or(1000);
@@ -235,19 +227,18 @@ pub fn run() -> io::Result<()> {
     let mut slots = buffer::<Slot<_>>(limits.slots)?;
     let mut ring = buffer(limits.ring)?;
     let mut removed = buffer(limits.delete_bytes)?;
-    let mut id = [0; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut id)?;
+    limits.generation = new_generation()?;
+    let outgoing = TcpListener::bind(subscribe)?;
     let log = if let Some(generation) = generation {
         if discovery_ms == 0 || transfer_ms == 0 {
             return Err(invalid("recovery timeouts must be positive"));
         }
         recovery::Discovery {
             generation,
-            port: recovery_port.unwrap_or(0),
             window: Duration::from_millis(discovery_ms),
             transfer: Duration::from_millis(transfer_ms),
         }
-        .restore(&limits, &mut slots, &arena)?
+        .restore(&outgoing, &limits, &mut slots, &arena)?
     } else {
         hermes_core::Log::new(&mut slots, &arena, limits.arena, now())
             .map_err(|_| invalid("invalid log storage"))?
@@ -255,14 +246,13 @@ pub fn run() -> io::Result<()> {
     let mut topic = Topic::from_log_with_history(log, &mut ring, &mut removed)
         .map_err(|_| invalid("invalid topic storage"))?;
     let incoming = TcpListener::bind(publish)?;
-    let outgoing = TcpListener::bind(subscribe)?;
     let running = unix::shutdown_signals()?;
     // Keep the address line stable for tools that read only the first line.
     let startup = format!(
         "publish {} subscribe {}\ngeneration {:032x}\n",
         incoming.local_addr()?,
         outgoing.local_addr()?,
-        u128::from_be_bytes(id)
+        limits.generation
     );
     io::stderr().write_all(startup.as_bytes())?;
     serve_ready(incoming, outgoing, &mut topic, &limits, running)
@@ -333,6 +323,8 @@ fn serve_with_poll(
     let mut retry: [Option<Instant>; 2] = [None, None];
     let mut retry_delivery = false;
     let mut worker_timeout = 100;
+    let mut welcome = [hermes_core::client::REPLICA_ACK; 17];
+    welcome[1..].copy_from_slice(&limits.generation.to_be_bytes());
     while running() {
         workers.reclaim(&mut clients);
         // Transfer caught-up sockets before polling so the writer and inline
@@ -356,7 +348,7 @@ fn serve_with_poll(
                 .state
                 .has_pending(topic, snapshot.as_ref().map(|s| &s.state))
             {
-                Ok(pending) => pending,
+                Ok(pending) => pending || c.socket.replica.is_some_and(|sent| sent < welcome.len()),
                 Err(_) => return false,
             };
             if !pending && !c.state.is_connecting() && !c.socket.flushing() {
@@ -410,12 +402,18 @@ fn serve_with_poll(
             let Some(p) = reads.next() else { return false };
             match c.socket.ready(p.events, p.revents) {
                 Ok(0) => true,
-                Ok(WRITE) => keep(c.write_encoded(
-                    topic,
-                    snapshot.as_ref(),
-                    limits.budget.min(SNAPSHOT_CHUNK),
-                    &mut workers.encoder,
-                )),
+                Ok(WRITE) => {
+                    let budget = limits.budget.min(SNAPSHOT_CHUNK);
+                    // Finish the uncompressed generation reply before sending the shared image.
+                    if let Some(sent) = c.socket.replica
+                        && sent < welcome.len()
+                    {
+                        let written =
+                            write_chunk(&mut c.socket, &welcome[sent..], budget, &mut c.progress);
+                        return keep(written.map(|n| c.socket.replica = Some(sent + n)));
+                    }
+                    keep(c.write_encoded(topic, snapshot.as_ref(), budget, &mut workers.encoder))
+                }
                 Ok(READ) if c.state.is_connecting() => keep(c.read_request(topic, &mut snapshot)),
                 Err(e) => keep::<()>(Err(e)),
                 _ => false,
@@ -562,6 +560,7 @@ impl Limits {
     fn tiny() -> Self {
         Self {
             transport: Transport::default(),
+            generation: 1,
             workers: 1,
             queue: 64,
             slots: 3,

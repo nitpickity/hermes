@@ -54,8 +54,11 @@ for publication while a write is in flight.
 | `Retry` | Schedule another turn. A bounded scan made progress without producing a frame. |
 | `Idle` | Wait for a new publication. |
 
-The eight-byte request selects a shared snapshot at zero or an independent
-catch-up cursor otherwise. A failed resume requires a fresh snapshot.
+`received` returns `None` until the [join](CLIENT.md#subscribe) is complete.
+`Join::After(0)` selects a shared snapshot and a positive checkpoint selects
+an independent catch-up cursor. A failed resume requires a fresh snapshot.
+For `Join::Replica`, send `REPLICA_ACK` and the broker's big-endian u128
+generation before writing any bytes of the shared snapshot.
 For readiness-based scheduling, `is_connecting()` identifies a pending
 request. Once a shared snapshot exists for any joiners, `has_pending`
 checks for delivery work without staging a frame. This includes scan work

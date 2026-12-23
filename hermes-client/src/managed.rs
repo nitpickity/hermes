@@ -1,6 +1,9 @@
 use super::*;
 use crate::stream::Reader;
-use hermes_core::{Frame, client::Subscriber};
+use hermes_core::{
+    Frame,
+    client::{Join, Subscriber},
+};
 use parking_lot::{FairMutex as Mutex, FairMutexGuard as MutexGuard};
 use std::future::poll_fn;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -220,13 +223,13 @@ impl View {
 
 impl Client {
     /// Wait for a complete initial snapshot. Reconnect automatically after
-    /// Ready, with a fresh map by default. Never contact a recovery listener.
+    /// Ready, with a fresh map by default. Never offer the view for recovery.
     pub async fn subscribe(&self) -> Result<Subscription, Error> {
         self.subscribe_inner(None).await
     }
 
-    /// Bind one externally identified broker lifetime for a possible donation.
-    /// After disconnect, always rejoin from zero. See [Replica].
+    /// Volunteer for recovery on every join. After disconnect, offer an
+    /// eligible view to the same service before rebuilding from zero.
     pub async fn subscribe_with_replica(&self, replica: Replica) -> Result<Subscription, Error> {
         replica.validate()?;
         self.subscribe_inner(Some(replica)).await
@@ -238,7 +241,7 @@ impl Client {
         // Until Ready the caller's future owns everything. Cancelling it
         // cannot leave an orphaned reader or a background reconnect loop.
         let (socket, _) = self.connect(&self.subscribe).await?;
-        let reader = self.load(socket, 0, &view).await?;
+        let reader = self.load(socket, 0, &view, replica.is_some()).await?;
         let (stop, mut shutdown) = watch::channel(());
         let client = self.clone();
         let shared = view.clone();
@@ -264,9 +267,20 @@ impl Client {
         Ok(Subscription { view, stop })
     }
 
-    async fn load(&self, socket: Socket, after: u64, view: &Shared) -> Result<Reader, Error> {
+    async fn load(
+        &self,
+        socket: Socket,
+        after: u64,
+        view: &Shared,
+        replica: bool,
+    ) -> Result<Reader, Error> {
         timeout(self.join_timeout, async {
-            let mut reader = Reader::join(self, socket, after).await?;
+            let join = if replica {
+                Join::Replica
+            } else {
+                Join::After(after)
+            };
+            let mut reader = Reader::join(self, socket, join).await?;
             receive(&mut reader, view).await?;
             Ok(reader)
         })
@@ -277,7 +291,7 @@ impl Client {
         &self,
         mut reader: Reader,
         view: &Shared,
-        mut replica: Option<Replica>,
+        replica: Option<Replica>,
     ) -> Result<std::convert::Infallible, Error> {
         loop {
             // The core rejects a second Ready on a live connection.
@@ -288,12 +302,12 @@ impl Client {
                 return Err(cause);
             }
             view.lock().disconnect(cause, Phase::Disconnected);
+            let generation = reader.generation;
             let bytes = reader.into_buffer();
-            let binding = replica.take();
-            if let Some(config) = &binding
+            if let (Some(config), Some(generation)) = (&replica, generation)
                 && view.lock().freeze()?
             {
-                let result = config.offer(self, view, bytes).await;
+                let result = config.offer(self, generation, view, bytes).await;
                 let mut v = view.lock();
                 v.phase = Phase::Disconnected;
                 v.advance(now()?)?;
@@ -310,12 +324,12 @@ impl Client {
                     let (socket, peer) = self.connect(&self.subscribe).await?;
                     let head = view.lock().sub()?.head();
                     // No lock during external lifetime confirmation.
-                    let resume = binding.is_none()
+                    let resume = replica.is_none()
                         && head.is_some_and(|h| {
                             h != 0 && self.resume.as_ref().is_some_and(|confirm| confirm(peer, h))
                         });
                     let after = view.lock().restart(resume, self.live_bytes)?;
-                    self.load(socket, after, view).await
+                    self.load(socket, after, view, replica.is_some()).await
                 }
                 .await;
                 match attempt {

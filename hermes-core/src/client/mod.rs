@@ -5,6 +5,52 @@ use crate::log::{Scan, Step};
 use crate::{Entry, Error as StorageError, Frame, Log, Slot, StreamValidator, WireError};
 use core::alloc::Allocator;
 
+/// Ordinary joins send a checkpoint. Replicas always request a fresh view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Join {
+    After(u64),
+    Replica,
+}
+
+const fn extended(tag: u8) -> [u8; 9] {
+    let mut request = [0xff; 9];
+    request[8] = tag;
+    request
+}
+
+impl Join {
+    /// Keep the eight-byte request for ordinary checkpoints. All ones
+    /// introduces a tag, including for the last possible checkpoint.
+    pub fn encode(self, out: &mut [u8; 9]) -> &[u8] {
+        *out = match self {
+            Self::After(u64::MAX) => extended(0),
+            Self::Replica => extended(1),
+            Self::After(after) => {
+                out[..8].copy_from_slice(&after.to_be_bytes());
+                return &out[..8];
+            }
+        };
+        out
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Option<Self>, WireError> {
+        let Some((checkpoint, tag)) = bytes.split_first_chunk::<8>() else {
+            return Ok(None);
+        };
+        match (u64::from_be_bytes(*checkpoint), tag) {
+            (u64::MAX, []) => Ok(None),
+            (u64::MAX, [0]) => Ok(Some(Self::After(u64::MAX))),
+            (u64::MAX, [1]) => Ok(Some(Self::Replica)),
+            (after, []) => Ok(Some(Self::After(after))),
+            _ => Err(WireError::InvalidHeader),
+        }
+    }
+}
+
+/// A replica receives this tag and the broker's big-endian u128 generation
+/// before its first snapshot frame. Distinct from every frame tag.
+pub const REPLICA_ACK: u8 = b'R';
+
 /// Encode commands into a caller-owned buffer. A failed append leaves prior commands intact.
 pub struct Batch<'a> {
     buf: &'a mut [u8],
@@ -231,6 +277,15 @@ pub struct RecoveryCursor {
 /// A selected donor sends its snapshot only after receiving this byte.
 pub const SELECT_DONOR: u8 = 1;
 
+/// A recovering broker can reject ordinary joins and stale generations
+/// as soon as the incoming bytes differ from this prefix.
+pub fn offer_prefix(generation: u128) -> [u8; 25] {
+    let mut prefix = [0; 25];
+    prefix[..9].copy_from_slice(&extended(2));
+    prefix[9..].copy_from_slice(&generation.to_be_bytes());
+    prefix
+}
+
 impl<A: Allocator + Copy> Recovery<'_, A> {
     pub fn head(&self) -> u64 {
         self.head
@@ -241,13 +296,12 @@ impl<A: Allocator + Copy> Recovery<'_, A> {
     }
 
     /// The discovery header. Generation must identify the original broker.
-    pub fn offer(&self, generation: u128) -> [u8; 32] {
-        let mut bytes = [0; 32];
-        bytes[..4].copy_from_slice(b"HMR1");
-        bytes[4..20].copy_from_slice(&generation.to_be_bytes());
-        bytes[20..28].copy_from_slice(&self.head.to_be_bytes());
+    pub fn offer(&self, generation: u128) -> [u8; 37] {
+        let mut bytes = [0; 37];
+        bytes[..25].copy_from_slice(&offer_prefix(generation));
+        bytes[25..33].copy_from_slice(&self.head.to_be_bytes());
         // The number of slots fits in u32.
-        bytes[28..].copy_from_slice(&(self.count() as u32).to_be_bytes());
+        bytes[33..].copy_from_slice(&(self.count() as u32).to_be_bytes());
         bytes
     }
 

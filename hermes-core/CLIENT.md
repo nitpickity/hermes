@@ -104,15 +104,21 @@ the outcome unknown. Idle publisher connections time out after 60 seconds.
 
 ## Subscribe
 
-1. Connect and send exactly one **eight-byte unsigned big-endian sequence**.
-   Keep both halves open. There is no request header or further client input.
-   - Send zero for a full snapshot into an empty subscriber.
-   - To resume an intact disconnected subscriber from the **same topic
-     lifetime**, send `subscriber.resume()?.to_be_bytes()`. This reuses the
-     map and hides it until the next Ready. A source restart can reuse the
-     same numbers. Send zero whenever source identity is uncertain.
+1. Connect and send one request using `join.encode(&mut [0; 9])`. Keep both
+   halves open. Ordinary requests are eight-byte big-endian checkpoints.
+   - Use `Join::After(0)` for a full snapshot into an empty subscriber.
+   - For an intact disconnected subscriber from the **same topic lifetime**,
+     use `Join::After(subscriber.resume()?)`. This hides the map until the
+     next Ready. At `u64::MAX` the encoder appends byte 0 to the checkpoint.
+     A restarted source can reuse sequence numbers. Start fresh if identity
+     is uncertain.
+   - Use `Join::Replica` to volunteer for recovery and request a full snapshot.
+     Send eight 0xff bytes and byte 1. Read `REPLICA_ACK` (0x52) and the
+     broker's 16-byte big-endian generation before decoding frames. Keep that
+     generation with this view for [recovery](CLIENT-SPEC.md#recovery-offers).
 2. Apply puts and deletes to the private map. Sequences increase strictly
-   above the request and may have gaps. An expired put removes the previous value.
+   above the checkpoint (zero for a replica join) and may have gaps. An
+   expired put removes the previous value.
 3. At `Ready(head)`, expose the map. A cached snapshot may have newer
    changes waiting in history. Live sequences also increase strictly
    and may skip superseded values.
