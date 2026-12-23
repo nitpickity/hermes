@@ -67,8 +67,10 @@ at the original sequence. This clears an older value even if a reader
 missed the replacement. Expiry consumes no new sequence.
 
 In the example, sequences 3 and 4 remain. The slow reader stopped at 1.
-Sequence 2 is outside retention, so it must start over. A reader at 2
-can skip the superseded reference at 3 and receive A = 4.
+Sequence 2 is outside retention, so the live cursor returns `Lagged`.
+The reader can [resume](#resume) from 1 by scanning the log because
+no key was removed. A reader at 2 can replay the ring, skip the
+superseded reference at 3 and receive A = 4.
 
 - **Storage.** `Topic::new` and `Topic::from_log` use eight bytes per
   complete 16 bytes of history for references and the rest for removal

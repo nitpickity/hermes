@@ -197,9 +197,8 @@ impl Workers {
         &mut self,
         topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
     ) -> bool {
-        // A busy worker leaves its backlog in the ring. Never make another
-        // copy just to retry a full queue. Workers at the same position share
-        // the next chunk even when another worker is behind.
+        // Keep a busy worker's cursor in place. Stage one batch for all
+        // available workers at the same position.
         for i in 0..self.workers.len() {
             let worker = &mut self.workers[i];
             let Some(start) = worker.cursor else { continue };
@@ -452,8 +451,8 @@ impl Output {
     ) -> Option<Duration> {
         if state.lost.load(Ordering::Acquire) {
             // The writer cannot enqueue more until this flag clears.
-            // The ring has already overwritten unqueued bytes. No peer
-            // in this group can continue through the missing interval.
+            // The writer cannot continue this group's stream from its cursor.
+            // Close the group before accepting new handoffs.
             // Returned peers still own their slots until writer reclamation.
             let mut closed = self.peers.len();
             self.peers.clear();

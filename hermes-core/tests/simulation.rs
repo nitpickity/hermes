@@ -437,7 +437,7 @@ fn overrun_during_replay_discards_partial_input() {
         Put(1, 1, 9),
         Transfer(0, 1), // one byte sent from a staged replay frame
         Delete(0),
-        Put(2, 2, 9), // overwrite the next unread frame
+        Put(2, 2, 9), // overwrite the next unread reference
         Transfer(0, 3 * PUT_BYTES),
     ];
     let [stats, _] = run(Incremental, 2, &trace);

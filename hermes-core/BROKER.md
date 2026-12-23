@@ -14,7 +14,7 @@ cargo run -p hermes-core --example memory
 
 ## Embedding
 
-Keep one `Topic` and one state object per admitted connection. The host
+Share one `Topic` across connections. Keep one session per connection. The host
 maps those objects to its own handles. Dropping a connection drops only
 that session. The host owns admission limits, scheduling, clocks and the
 shutdown deadline. Supply a [topic allocator](README.md#caller-provided-allocator)

@@ -173,7 +173,7 @@ fn keys_must_fit_but_values_can_exceed_history() {
 }
 
 #[test]
-fn exact_fit_put_and_delete_at_every_ring_position() {
+fn full_payload_put_and_delete_at_every_removal_key_offset() {
     // Four-byte empty removal records visit all 17 offsets of the key buffer.
     const CAPACITY: usize = HEADER + 8;
     for key_len in 0..=8 {
@@ -235,7 +235,7 @@ fn rejected_overwrites_leave_the_previous_frame_and_snapshot_intact() {
         [frame, Frame::Ready { head: 1 }]
     );
 
-    topic.put(b"a", b"xx", 10).unwrap(); // Fits the ring. Expired puts need no payload allocation.
+    topic.put(b"a", b"xx", 10).unwrap(); // Expired puts need no payload allocation.
     assert_eq!(
         capture(&topic, &mut [0; HEADER * 2 + 8]).0,
         [Frame::Ready { head: 2 }]
