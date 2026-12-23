@@ -219,12 +219,18 @@ python3 hermes-broker/examples/broker_load.py
 ```
 
 The script starts fresh brokers on ephemeral ports. It compares 64,000 puts
-with zero and four live readers, then publishes during an initial join and
-a reconnect after loading 8,192 keys. Values are 1 KiB. Each latency sample
+with zero and four live readers, then publishes during two full joins
+after loading 8,192 keys. Both joins request sequence zero.
+Values are 1 KiB. Each latency sample
 covers sending 64 puts through receiving all 64 acknowledgements. The fanout
 rate includes draining the readers. The join runs stop at Ready and can
 have few samples. These measurements include Python client and loopback
 overhead. Use them for local comparisons.
+
+The fanout test waits for the byte count of all 64,000 puts. A slow
+reader can time out if the broker skips superseded puts. Use the
+[reference-map simulation](../hermes-core/tests/simulation.rs) to check
+convergence when delivery has gaps.
 
 For validated live delivery, CPU measurements, stalled readers and reconnect
 bursts, see the [Rust scaling benchmark](benchmarks/README.md).
