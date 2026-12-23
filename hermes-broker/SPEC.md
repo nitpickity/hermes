@@ -83,7 +83,7 @@ that prevents recovery or additional input. A successful join sends one
 Ready even when the reader is already current. Only hand off after Ready
 and all staged data have drained.
 
-For each connection, bytes accepted by the socket form an ordered prefix
+For each connection, decoded bytes accepted by the transport form an ordered prefix
 of one subscription. Disconnection can truncate a frame. Sequences increase
 strictly across mutations. Superseded puts can be skipped. Losing a
 required reference or removal key ends delivery.
@@ -115,6 +115,36 @@ required reference or removal key ends delivery.
 
 These rules preserve the [client visibility contract](../hermes-core/CLIENT-SPEC.md).
 They do not guarantee that a slow reader will converge under ongoing load.
+
+## Transport and handoff
+
+The default is the plain TCP protocol. TLS, when enabled, wraps all three
+listeners. The handshake completes before the first application byte.
+Compression applies only to data. Publish commands, subscription frames
+and recovery snapshot frames can be concatenated Zstandard frames.
+Eight-byte joins, acknowledgement bytes, offers and donor selection remain
+uncompressed. Enforce frame limits on decoded Hermes bytes. A malformed
+stream terminates that peer. Earlier accepted publications stand.
+
+The writer advances a shared snapshot or live batch cursor only for the
+complete Hermes frames it staged. One independent compression frame covers
+each nonempty chunk. The snapshot image length and socket offsets measure
+encoded bytes. The continuation always names a logical position.
+
+| Transition | Socket owner | Unsent bytes and next position |
+| --- | --- | --- |
+| Join through Ready | Writer | Offset into a shared image, then the image continuation |
+| Handoff | Worker FIFO | A join ordered before subsequent batches, at their starting cursor |
+| Partial write | Worker | Offset into an immutable batch. TLS owns any accepted but unflushed prefix |
+| Eviction | Return channel | One copy of the exact remaining suffix and the evicted batch's end cursor |
+| Catch-up | Writer | Drain that suffix unchanged, then stage individual frames from the cursor |
+| Rejoin | Worker FIFO | Only after all staged bytes and remaining logical changes have been accepted |
+
+The TLS session moves with the socket in both directions. It drains pending
+ciphertext before taking more application data. A partial write never
+causes a second encoding of the same suffix. The return preserves the
+last progress time and admission slot. A slow reader cannot pin an evicted
+batch in the shared pool. Lost history still closes the affected stream.
 
 ## Bounds and ownership
 

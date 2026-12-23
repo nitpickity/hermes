@@ -66,7 +66,9 @@ can stay live for weeks even if the ring wraps every minute.
 
 [`hermes-broker`](hermes-broker/README.md) runs that library over TCP on
 Linux and macOS. One writer orders mutations. Readers share snapshot
-buffers and batches of live updates. For a custom transport, drive the
+buffers and batches of live updates. The [Tokio client](hermes-client/README.md)
+provides ordered publishing, a pull-driven event stream and a cloneable
+map for local lookups. For a custom transport, drive the
 [client](hermes-core/CLIENT.md) and [broker](hermes-core/BROKER.md)
 protocols directly.
 
@@ -114,4 +116,13 @@ cargo run -p hermes-broker --example demo
 
 To run the standalone broker, use `cargo run --release --bin hermes-broker`.
 It listens on `127.0.0.1:7700` for publishers and `127.0.0.1:7701` for
-subscribers. Use a trusted network. Traffic is plaintext and unauthenticated.
+subscribers. Use a trusted network. The defaults are plaintext.
+[Optional TLS and Zstandard](hermes-broker/README.md#tls-and-zstandard) must
+be configured on both hosts.
+
+With the broker running, try the [managed client](hermes-client/examples/managed.rs)
+in another terminal. It publishes a value, reads it locally and observes its deletion.
+
+```sh
+cargo run -p hermes-client --example managed
+```

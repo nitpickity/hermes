@@ -13,7 +13,7 @@ const MAX_SLICES: usize = 32;
 
 type Batch = Arc<Vec<u8>>;
 enum Message {
-    Join(TcpStream),
+    Join(Socket),
     Data(Batch, Subscription),
 }
 
@@ -43,11 +43,12 @@ enum Runner {
     Thread(JoinHandle<()>),
 }
 
-#[derive(Default)]
 pub(super) struct Workers {
     workers: Vec<Worker>,
     pool: Vec<Batch>,
     next: usize,
+    pub(super) encoder: Encoder,
+    chunk: usize,
 }
 
 pub(super) struct PoolLayout {
@@ -69,13 +70,27 @@ pub(super) fn pool_layout(limits: &Limits) -> io::Result<PoolLayout> {
         .ok_or_else(|| invalid("worker queue overflow"))?;
     Ok(PoolLayout {
         batches,
-        bytes_per_batch: limits.budget.max(limits.frame),
+        bytes_per_batch: limits
+            .transport
+            .compression
+            .bound(limits.budget.max(limits.frame))?,
     })
 }
 
 impl Workers {
+    fn new(chunk: usize, encoder: Encoder) -> Self {
+        Self {
+            chunk,
+            encoder,
+            workers: Vec::new(),
+            pool: Vec::new(),
+            next: 0,
+        }
+    }
+
     pub(super) fn start(limits: &Limits) -> io::Result<Self> {
-        let mut group = Self::default();
+        let compression = limits.transport.compression;
+        let mut group = Self::new(limits.budget.max(limits.frame), compression.encoder()?);
         let layout = pool_layout(limits)?;
         group.pool.try_reserve_exact(layout.batches)?;
         for _ in 0..layout.batches {
@@ -87,8 +102,12 @@ impl Workers {
         for i in 0..limits.workers {
             let capacity = limits.subscribers / limits.workers
                 + usize::from(i < limits.subscribers % limits.workers);
-            let (mut output, returned) =
-                Output::new(capacity, limits.queue, limits.budget, limits.frame)?;
+            let (mut output, returned) = Output::new(
+                capacity,
+                limits.queue,
+                limits.budget,
+                compression.bound(limits.frame)?,
+            )?;
             let state = Arc::new(State::default());
             let (send, recv) = mpsc::sync_channel(limits.queue);
             let runner = if limits.workers == 1 {
@@ -217,7 +236,13 @@ impl Workers {
                 Ok(_) => {}
             }
             let mut end = start;
-            let Some(batch) = stage(&mut self.pool, topic, &mut end) else {
+            let Some(batch) = stage(
+                &mut self.pool,
+                topic,
+                &mut end,
+                &mut self.encoder,
+                self.chunk,
+            ) else {
                 worker.invalidate();
                 continue;
             };
@@ -253,10 +278,17 @@ impl Worker {
     }
 }
 
+#[cfg(all(test, feature = "zstd"))]
+thread_local! {
+    static STAGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn stage<'a>(
     pool: &'a mut [Batch],
     topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
     reader: &mut Subscription,
+    encoder: &mut Encoder,
+    chunk: usize,
 ) -> Option<&'a Batch> {
     let batch = pool.iter_mut().find(|b| Arc::strong_count(b) == 1)?;
     let buf = Arc::get_mut(batch)?;
@@ -265,12 +297,17 @@ fn stage<'a>(
     buf.resize(buf.capacity(), 0);
     let mut used = 0;
     for _ in 0..SCAN_STEPS {
-        match topic.read(reader, &mut buf[used..]) {
+        match topic.read(reader, buf.get_mut(used..chunk)?) {
             Ok(0) => break,
             Ok(n) => used += n,
             Err(TopicError::FrameTooLarge) if used != 0 => break,
             Err(_) => return None,
         }
+    }
+    if used != 0 {
+        #[cfg(all(test, feature = "zstd"))]
+        STAGED.set(STAGED.get() + 1);
+        used = encoder.encode_in_place(buf, used).ok()?;
     }
     buf.truncate(used);
     Some(batch)
@@ -290,7 +327,7 @@ impl Drop for Workers {
 }
 
 struct Peer {
-    socket: TcpStream,
+    socket: Socket,
     batch: u128,
     offset: usize,
     progress: Instant,
@@ -501,13 +538,13 @@ impl Output {
         self.set.clear();
         let now = Instant::now();
         for p in &mut self.peers {
-            let events = if p.batch == self.end {
+            let events = if p.batch == self.end && !p.socket.flushing() {
                 p.progress = now;
                 READ
             } else {
                 READ | WRITE
             };
-            self.set.push(watch(&p.socket, events));
+            self.set.push(watch(&p.socket, p.socket.interest(events)));
         }
         if self.set.is_empty() {
             self.history.clear();
@@ -528,38 +565,55 @@ impl Output {
         let mut ready = self.set.iter();
         let mut min = self.end;
         let mut progress = false;
+        let mut flushing = false;
         self.peers.retain_mut(|p| {
             let Some(event) = ready.next() else {
                 return false;
             };
-            if event.revents & !WRITE != 0 {
+            if now.duration_since(p.progress) >= Duration::from_secs(30) {
                 return false;
             }
-            if p.batch != self.end {
-                if now.duration_since(p.progress) >= Duration::from_secs(30) {
-                    return false;
+            let was_flushing = p.socket.flushing();
+            let ready = match p.socket.ready(event.events, event.revents) {
+                Ok(bits) => bits,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    0
                 }
-                if event.revents == WRITE {
-                    match p.write(&self.history, start, self.budget) {
-                        Ok(()) => {
-                            p.progress = now;
-                            progress = true;
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                            ) => {}
-                        Err(_) => return false,
+                Err(_) => return false,
+            };
+            if was_flushing && !p.socket.flushing() {
+                p.progress = now;
+                progress = true;
+            }
+            if ready & !WRITE != 0 {
+                return false;
+            }
+            if p.batch != self.end && ready == WRITE {
+                match p.write(&self.history, start, self.budget) {
+                    Ok(()) => {
+                        p.progress = now;
+                        progress = true;
                     }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => return false,
                 }
             }
+            flushing |= p.socket.flushing();
             min = min.min(p.batch);
             true
         });
         // min is in [start, end], including when the last peer disconnected.
         self.history.drain(..(min - start) as usize);
-        if min == self.end {
+        if min == self.end && !flushing {
             idle
         } else if progress {
             Duration::ZERO
@@ -575,7 +629,7 @@ mod tests {
 
     impl Subscriber {
         pub(super) fn live(
-            socket: TcpStream,
+            socket: Socket,
             topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
         ) -> Self {
             let mut image = SharedSnapshot::new(topic).unwrap();
@@ -593,15 +647,184 @@ mod tests {
         }
     }
 
-    fn pair() -> (TcpStream, TcpStream) {
+    fn pair() -> (Socket, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let receiver = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         receiver
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let (sender, _) = listener.accept().unwrap();
-        sender.set_nonblocking(true).unwrap();
-        (sender, receiver)
+        (Transport::default().accept(sender).unwrap(), receiver)
+    }
+
+    #[test]
+    fn handoff_at_each_byte_drains_the_exact_suffix_before_catch_up() {
+        let frame = HEADER + 8;
+        let mut slots = [Slot::EMPTY; 2];
+        let mut history = [0; 512];
+        let mut topic = Topic::new(&mut slots, std::alloc::System, 32, &mut history, 0).unwrap();
+        let mut cursor = topic.subscribe();
+        topic.read(&mut cursor, &mut [0; HEADER]).unwrap();
+        topic.put(b"k", b"payload", 9).unwrap();
+        let mut first = vec![0; frame];
+        let n = topic.read(&mut cursor, &mut first).unwrap();
+        first.truncate(n);
+        let mut end = cursor;
+        topic.delete(b"k").unwrap();
+        let mut next = vec![0; frame];
+        let n = topic.read(&mut end, &mut next).unwrap();
+        next.truncate(n);
+        let modes = [
+            Compression::Off,
+            #[cfg(feature = "zstd")]
+            Compression::Zstd,
+        ];
+        for mode in modes {
+            let mut encoder = mode.encoder().unwrap();
+            let first = encoder.encode(&first).unwrap().to_vec();
+            let next = encoder.encode(&next).unwrap().to_vec();
+            let expected = [&first[..], &next].concat();
+            for tls in [false, true] {
+                if tls && !cfg!(feature = "tls") {
+                    continue;
+                }
+                for offset in 0..=first.len() {
+                    let (socket, receiver) = pair();
+                    let (mut socket, mut receiver): (Socket, Box<dyn Read>) = {
+                        #[cfg(feature = "tls")]
+                        if tls {
+                            let (s, r) = socket.test_pair(receiver);
+                            (s, Box::new(r))
+                        } else {
+                            (socket, Box::new(receiver))
+                        }
+                        #[cfg(not(feature = "tls"))]
+                        {
+                            (socket, Box::new(receiver))
+                        }
+                    };
+                    socket.write_all(&first[..offset]).unwrap();
+                    assert_eq!(socket.flushing(), tls && offset != 0);
+                    let progress = Instant::now();
+                    let peer = Peer {
+                        socket,
+                        batch: 0,
+                        offset,
+                        progress,
+                    };
+                    let mut reader = peer
+                        .resume(&first, cursor, mode.bound(frame).unwrap())
+                        .unwrap();
+                    assert_eq!(reader.progress, progress);
+                    for i in offset..expected.len() {
+                        if i < first.len() {
+                            assert!(reader.state.continuation().is_none());
+                        }
+                        if i == first.len() {
+                            assert!(reader.state.continuation() == Some(cursor));
+                        }
+                        while reader.socket.flushing() {
+                            reader.socket.ready(WRITE, WRITE).unwrap();
+                        }
+                        reader.write_encoded(&topic, None, 1, &mut encoder).unwrap();
+                    }
+                    assert!(reader.state.continuation() == Some(end));
+                    while reader.socket.flushing() {
+                        reader.socket.ready(WRITE, WRITE).unwrap();
+                    }
+                    let mut received = vec![0; expected.len()];
+                    receiver.read_exact(&mut received).unwrap();
+                    assert_eq!(received, expected, "offset {offset} TLS {tls} {mode:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_evictions_leave_an_aligned_peer_live() {
+        let frame = HEADER + 2;
+        let mut slots = [Slot::EMPTY];
+        let mut history = [0; 512];
+        let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, 0).unwrap();
+        let mut cursor = topic.subscribe();
+        topic.read(&mut cursor, &mut [0; HEADER]).unwrap();
+        let (mut output, returned) = Output::new(2, 1, frame, frame).unwrap();
+        let state = State::default();
+        state.active.store(2, Ordering::Release);
+        let (fast, mut healthy) = pair();
+        let (slow, mut lagging) = pair();
+        output.receive(Message::Join(fast), &state);
+        output.receive(Message::Join(slow), &state);
+        let mut expected = Vec::new();
+        for round in 0..8 {
+            for i in 0..2 {
+                topic.put(b"k", &[2 * round + i], 10).unwrap();
+                let mut bytes = vec![0; frame];
+                assert_eq!(topic.read(&mut cursor, &mut bytes).unwrap(), frame);
+                expected.extend_from_slice(&bytes);
+                output.receive(Message::Data(Arc::new(bytes), cursor), &state);
+                let start = output.end - 1;
+                // The fast socket drains the new batch each turn. The slow
+                // one always falls behind inside the first frame of a pair.
+                output.peers[0]
+                    .write(&output.history, start, frame)
+                    .unwrap();
+                if i == 0 {
+                    output.peers[1]
+                        .write(&output.history, start, round as usize + 1)
+                        .unwrap();
+                }
+            }
+            assert_eq!(output.peers.len(), 1);
+            let mut reader = returned.try_recv().unwrap();
+            assert!(reader.state.continuation().is_none());
+            while reader.state.has_pending(&topic, None).unwrap() {
+                reader.write_resumable(&topic, None, 3).unwrap();
+            }
+            assert!(reader.state.continuation() == Some(cursor));
+            output.receive(Message::Join(reader.socket), &state);
+        }
+        drop(output);
+        for socket in [&mut healthy, &mut lagging] {
+            let mut received = Vec::new();
+            socket.read_to_end(&mut received).unwrap();
+            assert_eq!(received, expected);
+        }
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn aligned_workers_compress_once_per_live_batch() {
+        for count in [1, 4, 16] {
+            let mut slots = [Slot::EMPTY];
+            let mut history = [0; 512];
+            let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, 0).unwrap();
+            let mut cursor = topic.subscribe();
+            topic.read(&mut cursor, &mut [0; HEADER]).unwrap();
+            let mut group = Workers::new(HEADER + 2, Compression::Zstd.encoder().unwrap());
+            let bound = Compression::Zstd.bound(HEADER + 2).unwrap();
+            for _ in 0..count {
+                let (send, recv) = mpsc::sync_channel(1);
+                let (output, returned) = Output::new(1, 1, 1, bound).unwrap();
+                let state = Arc::new(State::default());
+                state.active.store(1, Ordering::Release);
+                group.workers.push(Worker {
+                    returned,
+                    cursor: Some(cursor),
+                    state,
+                    capacity: 1,
+                    send,
+                    runner: Runner::Inline(output, recv),
+                });
+                group.pool.push(Arc::new(Vec::with_capacity(bound)));
+            }
+            topic.put(b"k", b"v", 9).unwrap();
+            STAGED.set(0);
+            assert!(!group.distribute(&topic));
+            assert_eq!(STAGED.get(), 1);
+            assert_eq!(Arc::strong_count(&group.pool[0]), count + 1);
+            eprintln!("{count} aligned workers, {} compression call", STAGED.get());
+        }
     }
 
     #[test]
@@ -646,7 +869,15 @@ mod tests {
         let mut pool = [Arc::new(Vec::with_capacity(HEADER + 2))];
         output.receive(Message::Join(slow), &state);
         topic.put(b"k", b"v", 9).unwrap();
-        let first = stage(&mut pool, &topic, &mut cursor).unwrap().clone();
+        let first = stage(
+            &mut pool,
+            &topic,
+            &mut cursor,
+            &mut Encoder::default(),
+            HEADER + 2,
+        )
+        .unwrap()
+        .clone();
         output.receive(Message::Data(first.clone(), cursor), &state);
         output.send_ready();
         assert_eq!(output.peers[0].offset, 5);
@@ -712,7 +943,7 @@ mod tests {
         while !join.is_ready() {
             topic.read(&mut join, &mut [0; HEADER + 2]).unwrap();
         }
-        let mut workers = Workers::default();
+        let mut workers = Workers::new(HEADER + 2, Encoder::default());
 
         workers.pool.push(Arc::new(Vec::with_capacity(HEADER + 2)));
         let mut inboxes = Vec::new();
@@ -769,7 +1000,7 @@ mod tests {
         let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut ring, 0).unwrap();
         let mut join = topic.subscribe();
         topic.read(&mut join, &mut [0; HEADER]).unwrap();
-        let mut workers = Workers::default();
+        let mut workers = Workers::new(HEADER + 2, Encoder::default());
         for _ in 0..3 {
             workers.pool.push(Arc::new(Vec::with_capacity(HEADER + 2)));
         }
@@ -953,11 +1184,8 @@ mod tests {
         let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut ring, 0).unwrap();
         let mut join = topic.subscribe();
         topic.read(&mut join, &mut [0; HEADER]).unwrap();
-        let mut workers = Workers {
-            pool: vec![Arc::new(Vec::with_capacity(HEADER + 2))],
-            workers: Vec::new(),
-            next: 0,
-        };
+        let mut workers = Workers::new(HEADER + 2, Encoder::default());
+        workers.pool.push(Arc::new(Vec::with_capacity(HEADER + 2)));
         let shared = state.clone();
         let (start, wait) = mpsc::channel();
         let (mut output, returned) = Output::new(1, 2, HEADER + 2, HEADER + 2).unwrap();

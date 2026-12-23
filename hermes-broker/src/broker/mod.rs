@@ -1,6 +1,6 @@
 //! Single-topic TCP broker with one writer and outbound workers.
 mod recovery;
-mod unix;
+pub(crate) mod unix;
 pub use recovery::offer_recovery;
 mod workers;
 use super::*;
@@ -8,6 +8,7 @@ use std::os::fd::AsRawFd;
 use unix::{Interest, READ, WRITE};
 
 pub(super) struct Limits {
+    pub(super) transport: Transport,
     workers: usize,
     queue: usize,
     slots: usize,
@@ -24,6 +25,7 @@ pub(super) struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
+            transport: Transport::default(),
             workers: 1,
             queue: 64,
             slots: 100_000,
@@ -44,6 +46,14 @@ fn invalid(message: &'static str) -> io::Error {
 }
 
 impl Limits {
+    fn snapshot_staging(&self) -> usize {
+        if self.transport.compression == Compression::Off {
+            0
+        } else {
+            self.frame.max(SNAPSHOT_CHUNK)
+        }
+    }
+
     fn set(&mut self, key: &str, value: &str) -> io::Result<()> {
         let field = match key {
             "--io-workers" => &mut self.workers,
@@ -88,17 +98,34 @@ impl Limits {
             .ok_or_else(|| invalid("too many sockets"))?;
         // Bound all size calculations including a full rolling snapshot and ACK queues.
         let pool = workers::pool_layout(self)?;
+        let compression = self.transport.compression;
+        // A nonempty snapshot chunk has at least HEADER bytes. Even at that
+        // minimum Zstandard's compression bound is less than four times its input.
+        let compressed = compression != Compression::Off;
+        let snapshot = if compressed { 4 } else { 1 };
+        let staging = self.snapshot_staging();
         let mut total = 0usize;
         for (n, size) in [
             (pool.batches, pool.bytes_per_batch),
-            (self.subscribers + 1, pool.bytes_per_batch),
+            // Each reader holds at most one catch-up frame or evicted suffix.
+            (self.subscribers, pool.bytes_per_batch),
+            (self.publishers, compression.decoder_bytes()),
+            (
+                self.publishers + self.subscribers,
+                self.transport.tls_output_bytes(),
+            ),
+            (1, staging),
+            (
+                usize::from(compressed),
+                compression.bound(staging.max(self.budget))?,
+            ),
             (pool.batches, 128),
             (self.slots, size_of::<Slot<&crate::Arena>>()),
-            (2, self.arena),
-            (2, self.ring),
-            (2, self.delete_bytes),
-            (self.slots, HEADER),
-            (1, HEADER),
+            (1 + snapshot, self.arena),
+            (1 + snapshot, self.ring),
+            (1 + snapshot, self.delete_bytes),
+            (self.slots, snapshot * HEADER),
+            (snapshot, HEADER),
             (count, size_of::<Interest>()),
             (self.publishers, size_of::<Publisher>()),
             (self.subscribers, size_of::<Subscriber>()),
@@ -123,12 +150,23 @@ pub fn run() -> io::Result<()> {
     let mut recovery_port = None;
     let mut discovery_ms = None;
     let mut transfer_ms = None;
+    #[cfg(feature = "tls")]
+    let (mut cert, mut key_path) = (None, None);
     let mut args = std::env::args_os().skip(1);
     while let Some(key) = args.next() {
+        if key == "--zstd" {
+            #[cfg(feature = "zstd")]
+            {
+                limits.transport = limits.transport.zstd();
+                continue;
+            }
+            #[cfg(not(feature = "zstd"))]
+            return Err(invalid("rebuild with --features zstd"));
+        }
         if key == "--help" {
             return writeln!(
                 io::stdout(),
-                "hermes-broker [--publish IP:PORT] [--subscribe IP:PORT] [--slots N] [--arena BYTES] [--ring BYTES] [--delete-bytes BYTES] [--frame BYTES] [--publishers N] [--subscribers N] [--receive BYTES] [--budget BYTES] [--io-workers N] [--io-queue N] [--recover GENERATION_HEX [--recovery-port PORT] [--discovery-ms N] [--transfer-ms N]]"
+                "hermes-broker [--tls-cert PEM --tls-key PEM] [--zstd] [--publish IP:PORT] [--subscribe IP:PORT] [--slots N] [--arena BYTES] [--ring BYTES] [--delete-bytes BYTES] [--frame BYTES] [--publishers N] [--subscribers N] [--receive BYTES] [--budget BYTES] [--io-workers N] [--io-queue N] [--recover GENERATION_HEX [--recovery-port PORT] [--discovery-ms N] [--transfer-ms N]]"
             );
         }
         let value = args
@@ -136,6 +174,12 @@ pub fn run() -> io::Result<()> {
             .and_then(|v| v.into_string().ok())
             .ok_or_else(|| invalid("missing or invalid option value"))?;
         match key.to_str().ok_or_else(|| invalid("invalid option"))? {
+            #[cfg(feature = "tls")]
+            "--tls-cert" => cert = Some(value),
+            #[cfg(feature = "tls")]
+            "--tls-key" => key_path = Some(value),
+            #[cfg(not(feature = "tls"))]
+            "--tls-cert" | "--tls-key" => return Err(invalid("rebuild with --features tls")),
             "--publish" => publish = value,
             "--subscribe" => subscribe = value,
             "--recover" => {
@@ -167,6 +211,16 @@ pub fn run() -> io::Result<()> {
             }
             name => limits.set(name, &value)?,
         }
+    }
+    #[cfg(feature = "tls")]
+    match (cert, key_path) {
+        (None, None) => {}
+        (Some(cert), Some(key)) => {
+            limits.transport = limits
+                .transport
+                .tls(&std::fs::read(cert)?, &std::fs::read(key)?)?;
+        }
+        _ => return Err(invalid("TLS requires both --tls-cert and --tls-key")),
     }
     if generation.is_none()
         && (recovery_port.is_some() || discovery_ms.is_some() || transfer_ms.is_some())
@@ -271,6 +325,9 @@ fn serve_with_poll(
     clients.try_reserve_exact(limits.subscribers)?;
     incoming.set_nonblocking(true)?;
     outgoing.set_nonblocking(true)?;
+    let compression = limits.transport.compression;
+    let frame_storage = compression.bound(limits.frame)?;
+    let mut scratch = buffer(limits.snapshot_staging())?;
     let mut workers = workers::Workers::start(limits)?;
     let mut snapshot: Option<SharedSnapshot> = None;
     let mut retry: [Option<Instant>; 2] = [None, None];
@@ -293,6 +350,7 @@ fn serve_with_poll(
         }
         // Keep the poll order stable through dispatch. Serve readers before
         // new writes can overwrite unread references. Admit new sockets last.
+        let mut buffered = false;
         clients.retain_mut(|c| {
             let pending = match c
                 .state
@@ -301,32 +359,36 @@ fn serve_with_poll(
                 Ok(pending) => pending,
                 Err(_) => return false,
             };
-            if !pending && !c.state.is_connecting() {
+            if !pending && !c.state.is_connecting() && !c.socket.flushing() {
                 c.progress = Instant::now();
             } else if c.progress.elapsed() > Duration::from_secs(30) {
                 return false;
             }
-            set.push(watch(&c.socket, if pending { READ | WRITE } else { READ }));
+            let events = c.socket.interest(if pending { READ | WRITE } else { READ });
+            buffered |= events & READ != 0 && c.socket.buffered();
+            set.push(watch(&c.socket, events));
             true
         });
         let boundary = set.len();
         writers.retain(|w| {
-            if w.last.elapsed() > Duration::from_secs(60) {
+            if w.last.elapsed() > Duration::from_secs(60)
+                || (w.socket.handshaking() && w.last.elapsed() > Duration::from_secs(30))
+                || (w.state.is_closed() && !w.draining())
+            {
                 return false;
             }
-            set.push(watch(
-                &w.socket,
-                if w.state.pending().is_empty() {
-                    READ
-                } else {
-                    WRITE
-                },
-            ));
+            let events = w.socket.interest(if w.state.pending().is_empty() {
+                READ
+            } else {
+                WRITE
+            });
+            buffered |= events == READ && (w.decoder.buffered() || w.socket.buffered());
+            set.push(watch(&w.socket, events));
             true
         });
         let building = snapshot.as_ref().is_some_and(|s| !s.state.is_ready());
         // Retry a full FIFO even if the publisher stops after the last batch.
-        let timeout = if building {
+        let timeout = if building || buffered {
             0
         } else if retry_delivery {
             1
@@ -345,15 +407,17 @@ fn serve_with_poll(
         }
         let mut reads = set[2..boundary].iter();
         clients.retain_mut(|c| {
-            match reads.next().map(|p| p.revents) {
-                Some(0) => true,
-                Some(WRITE) => keep(c.write_resumable(
+            let Some(p) = reads.next() else { return false };
+            match c.socket.ready(p.events, p.revents) {
+                Ok(0) => true,
+                Ok(WRITE) => keep(c.write_encoded(
                     topic,
                     snapshot.as_ref(),
                     limits.budget.min(SNAPSHOT_CHUNK),
+                    &mut workers.encoder,
                 )),
-                Some(READ) => keep(c.read_request(topic, &mut snapshot)),
-                // Unexpected input, hangup or error ends the stream.
+                Ok(READ) if c.state.is_connecting() => keep(c.read_request(topic, &mut snapshot)),
+                Err(e) => keep::<()>(Err(e)),
                 _ => false,
             }
         });
@@ -362,11 +426,20 @@ fn serve_with_poll(
             let Some(event) = writes.next() else {
                 return false;
             };
-            if event.revents == 0 {
+            let bits = if event.events == READ && w.decoder.buffered() {
+                // Exhaust previously accepted compressed input before another read.
+                READ
+            } else {
+                match w.socket.ready(event.events, event.revents) {
+                    Ok(bits) => bits,
+                    Err(e) => return keep::<()>(Err(e)),
+                }
+            };
+            if bits == 0 {
                 return true;
             }
-            // An error or hangup alone is not permission to read a command.
-            event.revents & event.events != 0 && w.service(topic, limits.budget)
+            bits & event.events != 0
+                && (w.service(topic, limits.budget) || (w.state.is_closed() && w.socket.flushing()))
         });
         retry_delivery = workers.distribute(topic);
         worker_timeout = workers.pump();
@@ -388,7 +461,8 @@ fn serve_with_poll(
         if set[0].revents & READ != 0 {
             admit(&incoming, &mut retry[0], |socket| {
                 if writers.len() < limits.publishers
-                    && let Ok(w) = Publisher::new(socket, limits.receive, limits.frame)
+                    && let Ok(w) =
+                        Publisher::new(socket, limits.receive, limits.frame, &limits.transport)
                 {
                     writers.push(w)
                 }
@@ -396,20 +470,19 @@ fn serve_with_poll(
         }
         if set[1].revents & READ != 0 {
             admit(&outgoing, &mut retry[1], |socket| {
-                if clients.len() + workers.active() >= limits.subscribers
-                    || socket.set_nonblocking(true).is_err()
-                    || socket.set_nodelay(true).is_err()
+                if clients.len() + workers.active() < limits.subscribers
+                    && let Ok(socket) = limits.transport.accept(socket)
+                    && let Ok(c) = Subscriber::connecting(socket, frame_storage)
                 {
-                    return;
-                }
-                if let Ok(c) = Subscriber::connecting(socket, limits.frame) {
                     clients.push(c);
                 }
             });
         }
         if let Some(image) = &mut snapshot
             && !image.state.is_ready()
-            && image.step(topic).is_err()
+            && image
+                .build(topic, &mut scratch, &mut workers.encoder)
+                .is_err()
         {
             discard_snapshot(&mut clients, &mut snapshot);
         }
@@ -449,7 +522,7 @@ fn drain_replies(
     mut poll: impl FnMut(&mut [Interest], i32) -> io::Result<()>,
     elapsed: impl Fn() -> Duration,
 ) -> io::Result<()> {
-    writers.retain(|w| !w.state.pending().is_empty());
+    writers.retain(|w| w.draining() && !w.socket.handshaking());
     while !writers.is_empty() {
         if elapsed() >= Duration::from_secs(5) {
             return Err(io::ErrorKind::TimedOut.into());
@@ -463,10 +536,16 @@ fn drain_replies(
             return Err(io::ErrorKind::TimedOut.into());
         }
         let mut events = set.iter();
-        writers.retain_mut(|w| match events.next().map(|event| event.revents) {
-            Some(0) => true,
-            Some(bits) if bits & WRITE != 0 => keep(w.flush_ack()) && !w.state.pending().is_empty(),
-            _ => false,
+        writers.retain_mut(|w| {
+            let Some(event) = events.next() else {
+                return false;
+            };
+            match w.socket.ready(WRITE, event.revents) {
+                Ok(0) => w.draining(),
+                Ok(bits) if bits & WRITE != 0 => keep(w.flush_ack()) && w.draining(),
+                Err(e) => keep::<()>(Err(e)),
+                _ => false,
+            }
         });
     }
     Ok(())
@@ -482,6 +561,7 @@ impl Limits {
     }
     fn tiny() -> Self {
         Self {
+            transport: Transport::default(),
             workers: 1,
             queue: 64,
             slots: 3,
@@ -540,6 +620,17 @@ mod tests {
         );
         assert!(limits.set("--unknown", "42").is_err());
         assert!(limits.set("--frame", "-1").is_err());
+
+        #[cfg(feature = "zstd")]
+        {
+            let mut limits = Limits {
+                arena: isize::MAX as usize / 4,
+                ..Limits::tiny()
+            };
+            assert!(limits.validate().is_ok());
+            limits.transport = limits.transport.zstd();
+            assert!(limits.validate().is_err());
+        }
     }
 
     #[test]
@@ -682,8 +773,13 @@ mod tests {
         for writable in [true, false] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let mut socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            let mut writer =
-                Publisher::new(listener.accept().unwrap().0, 2 * (HEADER + 1), HEADER + 1).unwrap();
+            let mut writer = Publisher::new(
+                listener.accept().unwrap().0,
+                2 * (HEADER + 1),
+                HEADER + 1,
+                &Transport::default(),
+            )
+            .unwrap();
             let mut slots = [Slot::EMPTY];
             let mut ring = [0; HEADER + 1];
             let mut topic = Topic::new(&mut slots, std::alloc::System, 1, &mut ring, 0).unwrap();

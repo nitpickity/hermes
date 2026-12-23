@@ -13,7 +13,8 @@ from `tikv-jemalloc-sys` for the private arena. It leaves Rust's global
 allocator unchanged. On Linux, install a C toolchain and Make. On macOS,
 install the Xcode Command Line Tools with `xcode-select --install` if needed.
 
-Run from the workspace root on a trusted network. Traffic is plaintext and unauthenticated. A successful acknowledgement means the
+Run from the workspace root on a trusted network. By default traffic is
+plaintext and unauthenticated. A successful acknowledgement means the
 mutation was accepted in RAM. A normal restart starts empty.
 
 ```sh
@@ -32,6 +33,38 @@ takes two bound listeners, `&mut Topic` and a shutdown predicate. The caller
 keeps the topic after shutdown or an error. See the [broker contract](SPEC.md).
 The embedded host uses the supplied topic’s allocator and the default I/O
 limits. The CLI also offers startup configuration.
+
+## TLS and Zstandard
+
+Both are optional Cargo features and both default off at runtime. Enable
+either or both. For TLS with compression, supply a PEM certificate chain
+and matching private key.
+
+```sh
+cargo run --release -p hermes-broker --features tls,zstd -- \
+  --tls-cert chain.pem --tls-key key.pem --zstd
+```
+
+With the embedded host, pass `Transport::default().tls(chain, key)?.zstd()`
+to `serve_with_transport`. The [Tokio client](../hermes-client/README.md#tls-and-zstandard)
+must use the same modes. TLS 1.3 covers publishers, subscribers and the
+temporary loopback recovery listener. The client verifies the certificate
+and server name against configured roots. There is no plaintext fallback
+or client authentication. Only use recovery where local processes are
+trusted. The low-level blocking `offer_recovery` helper speaks plain TCP
+only. Use the Tokio client for either transport feature.
+
+Zstandard wraps Hermes data before TLS. Requests, replies, recovery offers
+and donor selection bypass compression. A publication batch, snapshot
+chunk or live batch finishes its own Zstandard frame. A selected donor and
+an individual catch-up reader use one frame per update. Decoders accept
+concatenated frames. Avoid compressing secrets together with input an
+attacker controls. The size of encrypted output can reveal information
+about the secret.
+
+TLS uses rustls with the AWS-LC provider. A source build can require CMake.
+Zstandard uses the vendored library through `zstd-safe`. Neither changes
+the default wire format or adds dependencies to Hermes Core.
 
 ## Consumer-assisted recovery
 
@@ -52,7 +85,8 @@ cargo test -p hermes-broker --test resurrection -- --nocapture
 3. Start the replacement with `--recover GENERATION_HEX`. It prints a
    temporary IPv4 loopback address. Set `--recovery-port PORT` to choose
    a fixed port. Default discovery lasts 1,000 ms (`--discovery-ms`).
-4. On each willing consumer, connect to that address and call
+4. A [managed replica](../hermes-client/README.md#offer-a-replica) automatically
+   offers on disconnect. For plain TCP you can also call
    `hermes_broker::offer_recovery(socket, generation, &view)`. Configure
    socket timeouts to cover discovery and possible earlier transfers.
    Only selected donors send their views. An unselected offer may see EOF.
@@ -176,7 +210,7 @@ All sizes below are decimal byte counts. Connection and slot limits are counts.
 | `--publishers` | 32 | Concurrent publishing sockets |
 | `--subscribers` | 512 | Concurrent subscribing sockets |
 | `--receive` | 262144 | Buffer per connected publisher |
-| `--budget` | 131072 | Maximum bytes per publisher read or subscriber write per turn |
+| `--budget` | 131072 | Maximum decoded publisher bytes or staged subscriber bytes sent per turn, per socket |
 
 The CLI gives the writer a private jemalloc arena and thread cache. The
 [extent hooks](src/arena.rs) supply memory from one anonymous mapping of
@@ -210,6 +244,25 @@ socket memory and queue metadata.
 A budget smaller than a frame splits I/O across turns. A completed frame
 still applies atomically. Allocation, expiry and processing a batch
 can affect latency. The byte budget provides no wall-clock guarantee.
+
+With compression, reserve Zstandard's compression bound for each pool
+buffer and each catch-up frame. A returned reader keeps the actual encoded
+suffix. The writer shares one encoder and a reusable output buffer sized
+for the largest chunk, plus snapshot staging of `max(256 KiB, frame)`.
+The snapshot's logical limit applies to decoded bytes. Encoded storage
+can grow by the per-chunk compression bound and vector capacity slack.
+Each chunk includes at least one 25-byte frame. A conservative bound
+on encoded lengths for these chunks is four times the decoded budget.
+
+Each compressed input stream (publisher or selected donor in the broker,
+subscriber in the client) has 16 KiB of input staging and a decoder with
+a 1 MiB maximum history window, plus decoder workspace. Budget TLS session,
+handshake, certificate and record storage separately on both hosts. Broker
+TLS sessions cap queued application output at 64 KiB. Handshakes on the
+normal broker listeners have a 30 s limit. The earlier discovery deadline
+also applies during recovery. Startup checks the combined buffer sizes
+for overflow. Socket buffers, allocator overhead and native workspaces
+also contribute to total process memory.
 
 ## Loopback benchmark
 

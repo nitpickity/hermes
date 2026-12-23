@@ -343,3 +343,68 @@ fn superseded_references_yield_without_waiting_for_a_new_write() {
         wire(Frame::Ready { head: 301 })
     );
 }
+
+#[test]
+fn encoding_failures_preserve_snapshot_and_individual_positions() {
+    let mut slots = [Slot::EMPTY];
+    let mut history = [0; 128];
+    let mut topic = Topic::new(&mut slots, std::alloc::System, 2, &mut history, 0).unwrap();
+    topic.put(b"k", b"v", u64::MAX).unwrap();
+    let mut scratch = [0; 128];
+    let mut image = Snapshot::new(&topic);
+    for failure in [Err(Error::InvalidCapacity), Ok(0)] {
+        assert!(
+            image
+                .step_encoded(&topic, &mut scratch, 2, |_| failure)
+                .is_err()
+        );
+        assert_eq!(image.used(), 0);
+        assert!(!image.is_ready());
+    }
+    let raw = [wire(put(1, b"k")), wire(Frame::Ready { head: 1 })].concat();
+    image
+        .step_encoded(&topic, &mut scratch, 2, |chunk| {
+            assert_eq!(chunk, raw);
+            Ok(1)
+        })
+        .unwrap();
+    assert_eq!(image.used(), 1);
+    assert!(image.is_ready());
+    let mut reader = Subscriber::new(vec![0; HEADER + 2]).unwrap();
+    let snapshot = image.image(&[42]).unwrap();
+    send(
+        reader
+            .poll_encoded(&topic, Some(snapshot), |_, _| panic!("encoded twice"))
+            .unwrap(),
+    )
+    .written(1)
+    .unwrap();
+    let start = reader.continuation().unwrap();
+    topic.delete(b"k").unwrap();
+    for failure in [Err(Error::InvalidCapacity), Ok(0), Ok(usize::MAX)] {
+        assert!(reader.poll_encoded(&topic, None, |_, _| failure).is_err());
+        assert!(reader.continuation() == Some(start));
+    }
+    let out = send(
+        reader
+            .poll_encoded(&topic, None, |buf, n| {
+                assert_eq!(&buf[..n], wire(Frame::Delete { seq: 2, key: b"k" }));
+                buf[..2].copy_from_slice(b"ok");
+                Ok(2)
+            })
+            .unwrap(),
+    );
+    assert_eq!(out.bytes(), b"ok");
+    out.written(1).unwrap();
+    let rest = send(
+        reader
+            .poll_encoded(&topic, None, |_, _| panic!("encoded twice"))
+            .unwrap(),
+    );
+    assert_eq!(rest.bytes(), b"k");
+    rest.written(1).unwrap();
+    assert_eq!(
+        topic.has_pending(&reader.continuation().unwrap()),
+        Ok(false)
+    );
+}

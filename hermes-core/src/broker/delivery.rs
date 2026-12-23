@@ -59,6 +59,32 @@ impl Snapshot {
         Ok(())
     }
 
+    /// Stage a chunk in scratch space and append its encoded representation
+    /// to the shared image. Commit the cursor and transmitted length together.
+    /// The callback must append the whole chunk or leave the image unchanged.
+    pub fn step_encoded(
+        &mut self,
+        topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
+        scratch: &mut [u8],
+        steps: usize,
+        append: impl FnOnce(&[u8]) -> Result<usize, Error>,
+    ) -> Result<(), Error> {
+        let mut chunk = Self {
+            cursor: self.cursor,
+            used: 0,
+        };
+        chunk.step(topic, scratch, steps).map_err(Error::Topic)?;
+        if chunk.used != 0 {
+            let n = append(&scratch[..chunk.used])?;
+            if n == 0 {
+                return Err(Error::InvalidProgress);
+            }
+            self.used = self.used.checked_add(n).ok_or(Error::InvalidCapacity)?;
+        }
+        self.cursor = chunk.cursor;
+        Ok(())
+    }
+
     /// Pair this snapshot with the same storage passed to `step`.
     pub fn image<'a>(&self, bytes: &'a [u8]) -> Result<Image<'a>, Error> {
         Ok(Image {
@@ -161,6 +187,18 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
         topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
         image: Option<Image<'a>>,
     ) -> Result<Action<'a>, Error> {
+        self.poll_encoded(topic, image, |_, n| Ok(n))
+    }
+
+    /// Transform newly staged individual frames once. The first n bytes
+    /// contain one complete frame. Return the new length in the same buffer.
+    /// Shared images and previously staged suffixes are already encoded.
+    pub fn poll_encoded<'a>(
+        &'a mut self,
+        topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
+        image: Option<Image<'a>>,
+        encode: impl FnOnce(&mut [u8], usize) -> Result<usize, Error>,
+    ) -> Result<Action<'a>, Error> {
         let bytes = match &mut self.position {
             Position::Request(used) => {
                 return Ok(Action::Receive(Request {
@@ -186,14 +224,21 @@ impl<B: DerefMut<Target = [u8]>> Subscriber<B> {
             }
             Position::Stream(cursor) => {
                 if self.pending.is_empty() {
-                    let n = topic.read(cursor, &mut self.storage)?;
+                    let mut next = *cursor;
+                    let n = topic.read(&mut next, &mut self.storage)?;
                     if n == 0 {
+                        *cursor = next;
                         return Ok(if topic.has_pending(cursor)? {
                             Action::Retry
                         } else {
                             Action::Idle
                         });
                     }
+                    let n = encode(&mut self.storage, n)?;
+                    if n == 0 || n > self.storage.len() {
+                        return Err(Error::InvalidCapacity);
+                    }
+                    *cursor = next;
                     self.pending = 0..n;
                 } else {
                     topic.has_pending(cursor)?;

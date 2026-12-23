@@ -1,0 +1,25 @@
+[package]
+name = "hermes-client"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[features]
+tls = ["dep:tokio-rustls"]
+zstd = ["hermes-transport/zstd"]
+
+[dependencies]
+hermes-core = { path = "../hermes-core" }
+hermes-transport = { path = "../hermes-transport" }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"], optional = true }
+futures-core = "0.3"
+ouroboros = { version = "0.18", default-features = false }
+thiserror = "2"
+fastrand = "2"
+parking_lot = { version = "0.12", default-features = false }
+
+[dev-dependencies]
+hermes-broker = { path = "../hermes-broker" }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio-stream = { version = "0.1", default-features = false }

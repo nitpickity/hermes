@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Bounded publisher batches and subscriber state. The host owns transport and time.
 
+use crate::log::{Scan, Step};
 use crate::{Entry, Error as StorageError, Frame, Log, Slot, StreamValidator, WireError};
 use core::alloc::Allocator;
 
@@ -52,7 +53,7 @@ impl<'a> Batch<'a> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ack {
     Accepted,
     Rejected,
@@ -131,8 +132,14 @@ impl<'a, A: Allocator + Copy> Subscriber<'a, A> {
     }
 
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
+        self.entry(key).map(|e| e.value)
+    }
+
+    /// Includes the absolute deadline for reads during a frozen export.
+    /// The entry sequence is local to this map. Use head() for source progress.
+    pub fn entry(&self, key: &[u8]) -> Option<Entry<'_>> {
         self.head?;
-        self.view.get(key).map(|e| e.value)
+        self.view.get(key)
     }
 
     pub fn len(&self) -> usize {
@@ -215,6 +222,15 @@ pub struct Recovery<'a, A: Allocator + Copy> {
     view: &'a Log<'a, A>,
 }
 
+/// Position between frames. Only use with the same unchanged donor view.
+pub struct RecoveryCursor {
+    scan: Option<Scan>,
+    ordinal: u64,
+}
+
+/// A selected donor sends its snapshot only after receiving this byte.
+pub const SELECT_DONOR: u8 = 1;
+
 impl<A: Allocator + Copy> Recovery<'_, A> {
     pub fn head(&self) -> u64 {
         self.head
@@ -222,6 +238,46 @@ impl<A: Allocator + Copy> Recovery<'_, A> {
 
     pub fn count(&self) -> usize {
         self.view.len()
+    }
+
+    /// The discovery header. Generation must identify the original broker.
+    pub fn offer(&self, generation: u128) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        bytes[..4].copy_from_slice(b"HMR1");
+        bytes[4..20].copy_from_slice(&generation.to_be_bytes());
+        bytes[20..28].copy_from_slice(&self.head.to_be_bytes());
+        // The number of slots fits in u32.
+        bytes[28..].copy_from_slice(&(self.count() as u32).to_be_bytes());
+        bytes
+    }
+
+    pub fn cursor(&self) -> RecoveryCursor {
+        RecoveryCursor {
+            scan: Some(self.view.scan(0)),
+            ordinal: 0,
+        }
+    }
+
+    /// Borrow just one frame, so the host can release its lock during I/O.
+    /// Keep the view frozen between calls, including local expiration.
+    pub fn next_frame(&self, cursor: &mut RecoveryCursor) -> Result<Option<Frame<'_>>, WireError> {
+        let Some(scan) = &mut cursor.scan else {
+            return Ok(None);
+        };
+        match self.view.step(scan) {
+            Step::Entry(e) => {
+                cursor.ordinal = cursor.ordinal.checked_add(1).ok_or(WireError::OutOfOrder)?;
+                Ok(Some(Frame::Put(Entry {
+                    seq: cursor.ordinal,
+                    ..e
+                })))
+            }
+            Step::Done if cursor.ordinal == self.count() as u64 => {
+                cursor.scan = None;
+                Ok(Some(Frame::Ready { head: self.head }))
+            }
+            Step::Done | Step::Seek => Err(WireError::OutOfOrder),
+        }
     }
 
     /// Dense transfer ordinals detect omitted frames. Ready names the old

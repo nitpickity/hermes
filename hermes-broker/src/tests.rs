@@ -109,7 +109,14 @@ fn shared_snapshot_exact_fit_includes_a_full_ring_before_ready() {
     let join = || {
         let client = connect(listener.local_addr().unwrap());
         let (socket, _) = listener.accept().unwrap();
-        (Subscriber::new(socket, HEADER + 4).unwrap(), client)
+        (
+            Subscriber::new(
+                crate::Transport::default().accept(socket).unwrap(),
+                HEADER + 4,
+            )
+            .unwrap(),
+            client,
+        )
     };
     let (mut early, mut first) = join();
     image.step(&topic).unwrap();

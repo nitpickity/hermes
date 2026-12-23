@@ -5,8 +5,20 @@ edition = "2024"
 rust-version = "1.100"
 
 [dependencies]
+hermes-transport = { path = "../hermes-transport" }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
 hermes-core = { path = "../hermes-core" }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"
 tikv-jemalloc-sys = { version = "0.8", default-features = false }
+
+[features]
+tls = ["dep:rustls", "hermes-client/tls"]
+zstd = ["hermes-transport/zstd", "hermes-client/zstd"]
+
+[dev-dependencies]
+hermes-client = { path = "../hermes-client" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio-stream = { version = "0.1", default-features = false }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

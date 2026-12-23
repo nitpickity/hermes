@@ -5,6 +5,10 @@ It borrows metadata slots and uses the caller’s allocator for payloads.
 The host supplies transport, framing via `Frame::decode` and Unix time.
 See the [client contract](CLIENT-SPEC.md) and [blocking TCP adapter](examples/support/mod.rs).
 
+For Tokio, the [Rust client](../hermes-client/README.md) supplies the transport,
+clock and bounded storage. It supports raw events, managed lookups and
+opt-in recovery.
+
 ## Try TCP
 
 Run the broker and [client](examples/tcp.rs) in separate terminals on a

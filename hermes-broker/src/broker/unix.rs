@@ -5,7 +5,7 @@ use std::ffi::c_int;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(super) use libc::{POLLIN as READ, POLLOUT as WRITE, pollfd as Interest};
+pub(crate) use libc::{POLLIN as READ, POLLOUT as WRITE, pollfd as Interest};
 
 pub(super) fn wait(set: &mut [Interest], timeout_ms: c_int) -> io::Result<()> {
     let count = libc::nfds_t::try_from(set.len()).map_err(|_| io::ErrorKind::InvalidInput)?;

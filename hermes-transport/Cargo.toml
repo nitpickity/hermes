@@ -1,0 +1,12 @@
+[package]
+name = "hermes-transport"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[features]
+zstd = ["dep:zstd-safe"]
+
+[dependencies]
+zstd-safe = { version = "8.5", default-features = false, features = ["std", "vendored"], optional = true }

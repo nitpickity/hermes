@@ -144,6 +144,14 @@ impl<'a> Frame<'a> {
 
     /// None means retain the input and supply more bytes. On success return the unconsumed suffix.
     pub fn decode(input: &'a [u8]) -> Result<Option<(Self, &'a [u8])>, WireError> {
+        Self::decode_bounded(input, isize::MAX as usize)
+    }
+
+    /// Reject an oversized frame as soon as its header arrives. The limit includes the header.
+    pub fn decode_bounded(
+        input: &'a [u8],
+        limit: usize,
+    ) -> Result<Option<(Self, &'a [u8])>, WireError> {
         let Some((bytes, body)) = input.split_first_chunk::<HEADER>() else {
             return Ok(None);
         };
@@ -152,7 +160,8 @@ impl<'a> Frame<'a> {
         // A complete frame must fit in one input slice. Check before narrowing.
         let key_len = header.key_len();
         let value_len = header.value_len();
-        if !frame_fits(u64::from(key_len) + u64::from(value_len)) {
+        let payload = u64::from(key_len) + u64::from(value_len);
+        if !frame_fits(payload) || payload + HEADER as u64 > limit as u64 {
             return Err(WireError::TooLarge);
         }
         let seq = header.seq();
@@ -246,6 +255,15 @@ fn wire_header_layout() {
     assert_eq!(frame.encode_into(&mut out), Ok(wire.len()));
     assert_eq!(out, wire);
     assert_eq!(Frame::decode(&wire), Ok(Some((frame, &[][..]))));
+    assert_eq!(
+        Frame::decode_bounded(&wire[..HEADER], wire.len() - 1),
+        Err(WireError::TooLarge)
+    );
+    assert_eq!(Frame::decode_bounded(&wire[..HEADER], wire.len()), Ok(None));
+    assert_eq!(
+        Frame::decode_bounded(&wire, wire.len()),
+        Ok(Some((frame, &[][..])))
+    );
 }
 
 #[test]

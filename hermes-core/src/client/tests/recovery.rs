@@ -242,3 +242,31 @@ fn only_disconnected_consistent_views_can_export() {
             .eq([Frame::Ready { head: 4 }])
     );
 }
+
+#[test]
+fn cursor_matches_borrowed_frames_after_replacement_and_expiry() {
+    let mut slots = [Slot::EMPTY; 3];
+    let mut sub = Subscriber::new(&mut slots, System, 16, 0).unwrap();
+    for frame in [
+        put(1, b"a"),
+        put(3, b"b"),
+        put(4, b"a"),
+        Frame::Ready { head: 12 },
+    ] {
+        sub.apply(frame).unwrap();
+    }
+    sub.disconnect();
+    for time in [0, 9] {
+        sub.advance(time).unwrap();
+        let recovery = sub.recovery().unwrap();
+        let mut cursor = recovery.cursor();
+        for frame in recovery.frames() {
+            assert_eq!(
+                sub.recovery().unwrap().next_frame(&mut cursor),
+                Ok(Some(frame))
+            );
+        }
+        assert_eq!(recovery.next_frame(&mut cursor), Ok(None));
+        assert_eq!(recovery.next_frame(&mut cursor), Ok(None));
+    }
+}

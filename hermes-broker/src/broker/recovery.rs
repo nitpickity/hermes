@@ -1,7 +1,10 @@
 //! Trusted, startup-only loopback channel. Never accept a donation on a
 //! publisher or subscriber socket. Generations identify lifetimes, not users.
 use super::*;
-use hermes_core::{Frame, Log, client::Recovery};
+use hermes_core::{
+    Frame, Log,
+    client::{Recovery, SELECT_DONOR},
+};
 use std::net::{Ipv4Addr, Shutdown};
 
 const OFFER: usize = 32;
@@ -15,16 +18,10 @@ pub fn offer_recovery(
     generation: u128,
     view: &Recovery<'_, impl core::alloc::Allocator + Copy>,
 ) -> io::Result<()> {
-    let mut offer = [0; OFFER];
-    offer[..4].copy_from_slice(MAGIC);
-    offer[4..20].copy_from_slice(&generation.to_be_bytes());
-    offer[20..28].copy_from_slice(&view.head().to_be_bytes());
-    // Log capacity fits in u32.
-    offer[28..].copy_from_slice(&(view.count() as u32).to_be_bytes());
-    socket.write_all(&offer)?;
+    socket.write_all(&view.offer(generation))?;
     let mut request = [0];
     socket.read_exact(&mut request)?;
-    if request != [1] {
+    if request != [SELECT_DONOR] {
         return Err(invalid("invalid export request"));
     }
     let mut header = [0; HEADER];
@@ -40,7 +37,8 @@ pub fn offer_recovery(
 }
 
 struct Candidate {
-    socket: TcpStream,
+    socket: Socket,
+    admitted: Instant,
     offer: [u8; OFFER],
     used: usize,
 }
@@ -58,6 +56,15 @@ impl Candidate {
     fn collect(&mut self, generation: u128, slots: usize) -> bool {
         if self.used == OFFER {
             return true;
+        }
+        if self.socket.handshaking() && self.admitted.elapsed() >= Duration::from_secs(30) {
+            return false;
+        }
+        let events = self.socket.interest(READ);
+        match self.socket.ready(events, events) {
+            Ok(READ) => {}
+            Ok(_) => return true,
+            Err(e) => return keep::<()>(Err(e)),
         }
         match self.socket.read(&mut self.offer[self.used..]) {
             Ok(0) => return false,
@@ -105,9 +112,10 @@ impl Discovery {
                 }
                 match listener.accept() {
                     Ok((socket, _)) => {
-                        if socket.set_nonblocking(true).is_ok() {
+                        if let Ok(socket) = limits.transport.accept(socket) {
                             peers.push(Candidate {
                                 socket,
+                                admitted: Instant::now(),
                                 offer: [0; OFFER],
                                 used: 0,
                             });
@@ -151,7 +159,12 @@ impl Discovery {
             let mut log = Log::new(storage, heap, limits.arena, 0)
                 .map_err(|_| invalid("invalid recovery storage"))?;
             let head = donor.head();
-            match donor.transfer(&mut log, &mut bytes, self.transfer) {
+            match donor.transfer(
+                &mut log,
+                &mut bytes,
+                self.transfer,
+                limits.transport.compression,
+            ) {
                 Ok(()) => {
                     log.advance(now())
                         .map_err(|_| invalid("invalid recovery time"))?;
@@ -179,20 +192,46 @@ impl Candidate {
         log: &mut Log<'_, impl core::alloc::Allocator + Copy>,
         bytes: &mut [u8],
         timeout: Duration,
+        compression: Compression,
     ) -> io::Result<()> {
         let (head, count) = (self.head(), self.count());
         let mut socket = self.socket;
-        socket.set_nonblocking(false)?;
-        socket.set_write_timeout(Some(timeout))?;
-        socket.write_all(&[1])?;
+        let mut decoder = compression.decoder()?;
         let start = Instant::now();
-        import(log, head, count, bytes, |buf| {
-            let left = timeout.saturating_sub(start.elapsed());
-            if left.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
+        // Keep the socket nonblocking so a partial TLS record cannot extend
+        // the deadline. The selection byte is never compressed.
+        let wait = |socket: &mut Socket, desired| -> io::Result<()> {
+            loop {
+                let left = timeout.saturating_sub(start.elapsed());
+                if left.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                let events = socket.interest(desired);
+                if events == READ && socket.buffered() {
+                    return Ok(());
+                }
+                let mut event = watch(socket, events);
+                let millis = left.as_millis().clamp(1, i32::MAX as u128) as i32;
+                unix::wait(std::slice::from_mut(&mut event), millis)?;
+                if socket.ready(events, event.revents)? & desired != 0 {
+                    return Ok(());
+                }
             }
-            socket.set_read_timeout(Some(left))?;
-            socket.read(buf)
+        };
+        wait(&mut socket, WRITE)?;
+        socket.write_all(&[SELECT_DONOR])?;
+        import(log, head, count, bytes, |buf| {
+            loop {
+                if start.elapsed() >= timeout {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                if let Some(n) = decoder.read(buf, |dst| {
+                    wait(&mut socket, READ)?;
+                    socket.read(dst)
+                })? {
+                    return Ok(n);
+                }
+            }
         })
     }
 }
@@ -216,8 +255,8 @@ fn import(
         }
         used += n;
         let mut input = &bytes[..used];
-        while let Some((frame, rest)) =
-            Frame::decode(input).map_err(|_| invalid("invalid recovery frame"))?
+        while let Some((frame, rest)) = Frame::decode_bounded(input, bytes.len())
+            .map_err(|_| invalid("invalid recovery frame"))?
         {
             match frame {
                 Frame::Put(e)

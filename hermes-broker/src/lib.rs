@@ -3,8 +3,12 @@
 
 mod arena;
 mod broker;
+mod transport;
 use arena::Arena;
 pub use broker::{offer_recovery, run};
+use hermes_transport::{Compression, Decoder, Encoder};
+use transport::Socket;
+pub use transport::Transport;
 
 #[cfg(test)]
 use hermes_core::Frame;
@@ -58,17 +62,27 @@ fn protocol(error: hermes_core::broker::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("{error:?}"))
 }
 
-struct Publisher<S = TcpStream> {
+struct Publisher<S = Socket> {
+    decoder: Decoder,
     socket: S,
     state: hermes_core::broker::Publisher<Vec<u8>>,
     last: Instant,
 }
 
 impl Publisher {
-    fn new(socket: TcpStream, receive: usize, frame: usize) -> io::Result<Self> {
-        socket.set_nonblocking(true)?;
-        socket.set_nodelay(true)?;
-        Self::with_io(socket, receive, frame)
+    fn new(
+        socket: TcpStream,
+        receive: usize,
+        frame: usize,
+        transport: &Transport,
+    ) -> io::Result<Self> {
+        let mut writer = Self::with_io(transport.accept(socket)?, receive, frame)?;
+        writer.decoder = transport.compression.decoder()?;
+        Ok(writer)
+    }
+
+    fn draining(&self) -> bool {
+        !self.state.pending().is_empty() || self.socket.flushing()
     }
 }
 
@@ -81,6 +95,7 @@ impl<S: Read + Write> Publisher<S> {
             socket,
             state,
             last: Instant::now(),
+            decoder: Decoder::default(),
         })
     }
 
@@ -95,9 +110,13 @@ impl<S: Read + Write> Publisher<S> {
         }
         let input = self.state.input();
         let size = input.len().min(budget);
-        match self.socket.read(&mut input[..size]) {
-            Ok(0) => false,
-            Ok(n) => {
+        match self
+            .decoder
+            .read(&mut input[..size], |buf| self.socket.read(buf))
+        {
+            Ok(None) => true,
+            Ok(Some(0)) => false,
+            Ok(Some(n)) => {
                 self.last = Instant::now();
                 self.state.received(topic, n).is_ok() || !self.state.pending().is_empty()
             }
@@ -149,6 +168,34 @@ impl SharedSnapshot {
         })
     }
 
+    fn build(
+        &mut self,
+        topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
+        scratch: &mut [u8],
+        encoder: &mut Encoder,
+    ) -> io::Result<()> {
+        if scratch.is_empty() {
+            return self
+                .step(topic)
+                .map_err(|e| io::Error::other(format!("{e:?}")));
+        }
+        // In compressed mode limit counts remaining *decoded* bytes.
+        // Each nonempty append has at least one complete Hermes frame.
+        let len = self.limit.min(scratch.len());
+        self.state
+            .step_encoded(topic, &mut scratch[..len], SCAN_STEPS, |chunk| {
+                use hermes_core::broker::Error::InvalidCapacity;
+                let data = encoder.encode(chunk).map_err(|_| InvalidCapacity)?;
+                self.bytes
+                    .try_reserve(data.len())
+                    .map_err(|_| InvalidCapacity)?;
+                self.bytes.extend_from_slice(data);
+                self.limit -= chunk.len();
+                Ok(data.len())
+            })
+            .map_err(protocol)
+    }
+
     fn step(
         &mut self,
         topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
@@ -179,14 +226,14 @@ impl SharedSnapshot {
 }
 
 struct Subscriber {
-    socket: TcpStream,
+    socket: Socket,
     progress: Instant,
     state: hermes_core::broker::Subscriber<Vec<u8>>,
 }
 
 impl Subscriber {
     #[cfg(test)]
-    fn new(socket: TcpStream, frame: usize) -> io::Result<Self> {
+    fn new(socket: Socket, frame: usize) -> io::Result<Self> {
         let state = hermes_core::broker::Subscriber::new(buffer(frame)?).map_err(protocol)?;
         Ok(Self {
             socket,
@@ -195,7 +242,7 @@ impl Subscriber {
         })
     }
 
-    fn connecting(socket: TcpStream, frame: usize) -> io::Result<Self> {
+    fn connecting(socket: Socket, frame: usize) -> io::Result<Self> {
         Ok(Self {
             socket,
             state: hermes_core::broker::Subscriber::connecting(buffer(frame)?).map_err(protocol)?,
@@ -223,17 +270,36 @@ impl Subscriber {
         Ok(())
     }
 
+    #[cfg(test)]
     fn write_resumable(
         &mut self,
         topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
         snapshot: Option<&SharedSnapshot>,
         budget: usize,
     ) -> io::Result<()> {
+        self.write_encoded(topic, snapshot, budget, &mut Encoder::default())
+    }
+
+    fn write_encoded(
+        &mut self,
+        topic: &Topic<'_, impl core::alloc::Allocator + Copy>,
+        snapshot: Option<&SharedSnapshot>,
+        budget: usize,
+        encoder: &mut Encoder,
+    ) -> io::Result<()> {
         let image = snapshot
             .map(|s| s.state.image(&s.bytes))
             .transpose()
             .map_err(protocol)?;
-        match self.state.poll(topic, image).map_err(protocol)? {
+        match self
+            .state
+            .poll_encoded(topic, image, |buf, n| {
+                encoder
+                    .encode_in_place(buf, n)
+                    .map_err(|_| hermes_core::broker::Error::InvalidCapacity)
+            })
+            .map_err(protocol)?
+        {
             Action::Send(output) => {
                 let n = write_chunk(&mut self.socket, output.bytes(), budget, &mut self.progress)?;
                 output.written(n).map_err(protocol)
@@ -270,13 +336,20 @@ pub fn serve(
     topic: &mut Topic<'_, impl core::alloc::Allocator + Copy>,
     running: impl Fn() -> bool,
 ) -> io::Result<()> {
-    broker::serve_ready(
-        incoming,
-        outgoing,
-        topic,
-        &broker::Limits::default(),
-        running,
-    )
+    serve_with_transport(incoming, outgoing, topic, Transport::default(), running)
+}
+
+/// Like [serve] with a single policy for all publisher and subscriber sockets.
+pub fn serve_with_transport(
+    incoming: TcpListener,
+    outgoing: TcpListener,
+    topic: &mut Topic<'_, impl core::alloc::Allocator + Copy>,
+    transport: Transport,
+    running: impl Fn() -> bool,
+) -> io::Result<()> {
+    let mut limits = broker::Limits::default();
+    limits.transport = transport;
+    broker::serve_ready(incoming, outgoing, topic, &limits, running)
 }
 
 #[cfg(test)]

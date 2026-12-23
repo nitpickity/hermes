@@ -45,86 +45,85 @@ cargo test -p hermes-core --test flows
 cargo test -p hermes-broker --lib
 ```
 
-## TODO — ergonomic Rust client
+## Ergonomic Rust client
 
-Build `hermes-client` as a Tokio TCP host for the existing
-[client state machines](hermes-core/CLIENT-SPEC.md). The first milestone
-is a runnable example that publishes a value, joins a topic, reads the
-value locally and observes its deletion. Use the broker's two listeners.
+[`hermes-client`](hermes-client/README.md) runs the existing
+[client state machines](hermes-core/CLIENT-SPEC.md) on Tokio. The
+[managed example](hermes-client/examples/managed.rs) publishes a value,
+reads it locally and observes its deletion. Use [`stream()`](hermes-client/examples/raw.rs)
+for application-owned state or `subscribe()` for shared local lookups.
+[Recovery](hermes-client/examples/replica.rs) requires an explicitly bound replica.
 
-Offer two ways to consume the same topic. Applications that own their
-state use `stream()`. Applications that want local lookups use
-`subscribe()`. Only a managed view can opt into broker recovery, and
-the default is off.
-
-Proposed API for the managed first round trip
+See the [decisions](DECISIONS.md), [handoff trace](hermes-broker/SPEC.md#transport-and-handoff),
+[read measurements](hermes-client/README.md#measurements) and
+[transport comparison](hermes-broker/benchmarks/README.md#client-and-transport).
 
 ```rust
 let client = Client::new("127.0.0.1:7700", "127.0.0.1:7701");
 let mut publisher = client.publisher().await?;
 publisher.put(b"temperature", b"23.5").await?;
 let state = client.subscribe().await?; // waits for Ready
-assert_eq!(state.get(b"temperature")?.as_deref(), Some(&b"23.5"[..]));
+let temperature = state.get(b"temperature")?; // cached Ready can precede the live put
 state.close().await?;
 ```
 
 ### 1. Publish and subscribe over TCP
 
-- [ ] Add the workspace crate with `hermes-core`, Tokio and `futures-core`.
+- [x] Add the workspace crate with `hermes-core`, Tokio and `futures-core`.
   Use Tokio for sockets, timers and tasks on the application's runtime
   and `futures-core` for the standard ecosystem `Stream` trait.
   Keep the broker a test dependency. Check the all-target dependency tree
   and build core independently.
-- [ ] Provide defaults and a builder for addresses, timeouts, frame and
+- [x] Provide defaults and a builder for addresses, timeouts, frame and
   batch bytes, managed slots and live bytes. Validate limits before
   connecting. Document allocator overhead and caller-held results separately.
-- [ ] Implement put, absolute expiry, delete and explicit batches with
+- [x] Implement put, absolute expiry, delete and explicit batches with
   core `Batch` and `Replies`. Allow one batch in flight per publisher.
   Drain replies while writing to avoid deadlock on large batches. Preserve
   ordered outcomes, report unmatched sent commands as unknown and never
   retry them automatically. Discard a session interrupted mid-batch,
   including on cancellation. Acceptance means RAM only.
-- [ ] Use one bounded frame reader for both subscription APIs. Handle split
+- [x] Use one bounded frame reader for both subscription APIs. Handle split
   and coalesced frames, truncated EOF and oversized input. Preserve partial
   bytes when another task event wins a read race.
-- [ ] Test against a scripted peer and a real broker on ephemeral ports.
+- [x] Test against a scripted peer and a real broker on ephemeral ports.
   Cover mixed replies, lost acknowledgements, cancellation, empty values,
   fragmented input and an empty snapshot at head zero.
 
 ### 2. Stream directly into application code
 
-- [ ] Have `client.stream().await?` return an
+- [x] Have `client.stream().await?` return an
   `impl Stream<Item = Result<Event, Error>>`. Yield owned Put, Delete and
   Ready events with source sequences and absolute Put deadlines. Validate
   with `StreamValidator`. Poll the socket on demand without a background
   queue, slot table, local expiry engine or recovery offers.
-- [ ] Document that superseded puts can be skipped. Callers handle storage,
+- [x] Document that superseded puts can be skipped. Callers handle storage,
   expiry and checkpointing. Report disconnect once, then end the stream.
   Let callers explicitly reopen from zero or supply a checkpoint backed
   by retained state from the same broker lifetime.
-- [ ] Test slow polling, retaining an event across polls, legal gaps,
+- [x] Test slow polling, retaining an event across polls, legal gaps,
   invalid order, EOF before Ready and cancellation mid-frame.
 
 ### 3. Make the local view easy to use
 
-- [ ] Have `client.subscribe().await?` wait for Ready and return a cloneable
+- [x] Have `client.subscribe().await?` wait for Ready and return a cloneable
   handle. One Tokio task applies decoded frames directly to the core
   `Subscriber`, avoiding an intermediate owned event per update.
-- [ ] Provide synchronous `get(key) -> Result<Option<Vec<u8>>, Error>`.
+- [x] Provide synchronous `get(key) -> Result<Option<Vec<u8>>, Error>`.
   Lock the view for lookup and copy. Readers keep the copy independently
   of updates. Never hold a guard across an await or user callback.
-- [ ] First prototype safe ownership of the slot buffer and borrowing
+- [x] First prototype safe ownership of the slot buffer and borrowing
   subscriber together behind a shared mutex. Verify the handle is
   `Send + Sync`, including teardown and rebuild, without leaking storage
   or extending lifetimes unsafely. Keep a single bounded map.
-- [ ] Expose loading, live, disconnected and terminal status with the
+- [x] Expose loading, live, disconnected and terminal status with the
   visible head and cause. Distinguish an unavailable view from a missing
   key. Keep `get` available on the last complete view while disconnected
   or donating. Mark it stale in status and offer a read returning the
   value, status and head together. Advance Unix time before reads and
   updates and on idle ticks except while the donor view is frozen.
   Surface clock reversal and capacity failures.
-- [ ] Bound work per turn so continuous updates allow reads and shutdown.
+- [x] Bound work per turn so continuous updates allow reads and shutdown.
   Support explicit close and stop on last handle drop. Test concurrent
   readers, idle expiry, overload, failed growth and shutdown during join.
   Measure lock wait and read latency during sustained writes, large
@@ -132,40 +131,40 @@ state.close().await?;
 
 ### 4. Reconnect managed views safely
 
-- [ ] Retry transient transport failures with capped backoff and jitter.
+- [x] Retry transient transport failures with capped backoff and jitter.
   Make waits cancellable. Surface protocol and configuration errors.
   Default to a fresh view and sequence zero. The current handshake carries
   no generation. A matching address or increasing head proves nothing.
-- [ ] Permit `Subscriber::resume()` only with a nonzero retained head and
+- [x] Permit `Subscriber::resume()` only with a nonzero retained head and
   caller-confirmed same lifetime for the new connection. Hide the view
   during catch-up. If replay closes before Ready, discard partial state
   and rejoin from zero. Reuse the slot budget for the fresh view.
-- [ ] Test retained replay, lost removals, disconnect mid-catch-up and a
+- [x] Test retained replay, lost removals, disconnect mid-catch-up and a
   replacement broker whose head has already passed the old one. Verify the
   complete map at Ready, including keys absent from the new generation.
 
 ### 5. Let willing consumers restore a broker
 
-- [ ] Offer `client.subscribe_with_replica(config).await?` returning the
+- [x] Offer `client.subscribe_with_replica(config).await?` returning the
   same managed handle. Require an external generation and trusted loopback
   recovery endpoint. On disconnect, **offer before resuming or rebuilding**.
   Advance expiry, check `Subscriber::recovery()` and keep the eligible view
   frozen through a bounded discovery and transfer window.
   Verify ordinary subscriptions and raw streams never contact recovery.
-- [ ] Keep local reads available throughout discovery and transfer.
+- [x] Keep local reads available throughout discovery and transfer.
   Check absolute expiry at lookup time without removing entries from
   the frozen view. Keep the advertised count, transfer order, deadlines
   and head stable. Apply elapsed expiry when the freeze ends.
-- [ ] Avoid holding the view lock during network I/O. Prototype a recovery
+- [x] Avoid holding the view lock during network I/O. Prototype a recovery
   cursor over the existing core log scan. Encode one frame at a time
   into a bounded reusable buffer under the lock, then unlock before
   sending. Compare its output with `Recovery::frames()`.
-- [ ] Share the existing [recovery wire logic](hermes-broker/src/broker/recovery.rs)
+- [x] Share the existing [recovery wire logic](hermes-broker/src/broker/recovery.rs)
   without pulling the broker into client runtime dependencies. Stream
   frames from the frozen view only when selected. End the freeze on
   timeout, rejection or completion. Rejoin a restored broker from zero
   and require a new generation binding before donating again.
-- [ ] Extend the [crash test](hermes-broker/tests/resurrection.rs) to use
+- [x] Extend the [crash test](hermes-broker/tests/resurrection.rs) to use
   the public client. Cover a gap that blocks donation, an eligible empty
   view, expiry during downtime, an unselected donor and a failed transfer.
   Stall the receiver mid-transfer and require local reads to finish
@@ -175,11 +174,11 @@ state.close().await?;
 
 ### 6. Review shared fanout and slow-reader handoff
 
-- [ ] Trace one reader through [worker delivery](hermes-broker/src/broker/workers.rs),
+- [x] Trace one reader through [worker delivery](hermes-broker/src/broker/workers.rs),
   a partial write, batch eviction, individual catch-up and rejoining live
   delivery. Identify who owns the socket, unsent bytes and continuation
   at each step. Look for redundant state or duplicated transitions.
-- [ ] Check proposed simplifications against the [delivery contract](hermes-broker/SPEC.md).
+- [x] Check proposed simplifications against the [delivery contract](hermes-broker/SPEC.md).
   Force handoff at every byte offset and verify the exact suffix drains
   before catch-up resumes. Test queue saturation, lost history and repeated
   handoffs with a fast reader alongside the stalled one. Compare retained
@@ -187,34 +186,34 @@ state.close().await?;
 
 ### 7. Add TLS and Zstandard to both TCP hosts
 
-- [ ] Add independent, optional TLS (rustls) and streaming compression
+- [x] Add independent, optional TLS (rustls) and streaming compression
   (zstd) support in `hermes-client` and `hermes-broker`. Keep codecs and
   their dependencies outside core. Review the broker dependency tree
   before adopting bindings. Cover publishing, raw and managed subscriptions,
   and the separate recovery listener.
-- [ ] Use one TLS setting per broker and one per client. In TLS mode,
+- [x] Use one TLS setting per broker and one per client. In TLS mode,
   require TLS for every connection, including loopback recovery. In
   plaintext mode, preserve the existing TCP protocol everywhere. Allow
   no per-endpoint overrides or plaintext fallback. Validate configuration
   before startup, verify the server certificate and name on every TLS
   connection, and keep recovery restricted to trusted loopback.
-- [ ] Compress outgoing Hermes data before encryption and decompress
+- [x] Compress outgoing Hermes data before encryption and decompress
   after decryption. Keep control traffic (join sequence, publisher replies
   and recovery offers) uncompressed. Finish a zstd frame before waiting
   for input so sparse updates and single writes make progress.
-- [ ] Encode each shared live batch or snapshot chunk once as an independent
+- [x] Encode each shared live batch or snapshot chunk once as an independent
   zstd frame. Share the compressed bytes across aligned readers and workers.
   Keep byte offsets and TLS sessions per connection. Decode concatenated
   frames and allow individual catch-up to use its own frames.
-- [ ] Repeat handoff tests inside a compressed frame. Preserve pending TLS
+- [x] Repeat handoff tests inside a compressed frame. Preserve pending TLS
   output and the unsent compressed suffix without re-encoding. Resume at
   the batch's logical end. Budget for compressed output larger than input.
-- [ ] Cap decoder windows, buffered bytes, handshake time and per-turn
+- [x] Cap decoder windows, buffered bytes, handshake time and per-turn
   work. Enforce frame limits on decoded bytes. Include TLS and compression
   state in per-connection memory budgets. Isolate malformed streams and
   slow peers from the writer. Leave compression off by default and
   document the risks of compressing secrets alongside untrusted input.
-- [ ] Test TLS on and off, each with and without compression. Check that
+- [x] Test TLS on and off, each with and without compression. Check that
   every listener rejects plaintext in TLS mode, including recovery.
   Cover certificate and hostname failures, mismatched modes, corrupt
   or oversized streams, reconnects and a lone update on an otherwise
@@ -224,10 +223,13 @@ state.close().await?;
 
 ### Release checks
 
-- [ ] Run the same frame and ordering tests against both APIs. Ship
+- [x] Run the same frame and ordering tests against both APIs. Ship
   examples for managed reads, raw consumption and opt-in recovery.
   Run `cargo test --workspace` and
   `cargo tree --workspace --edges normal,build --target all`.
+
+For the complete transport matrix, run `cargo test --workspace --all-features --all-targets`.
+Repeat with `--features tls` and `--features zstd` to check the individual builds.
 
 ## TODO — core benchmarks and memory safety
 

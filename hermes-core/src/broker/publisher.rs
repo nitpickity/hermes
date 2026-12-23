@@ -54,12 +54,10 @@ impl<B: DerefMut<Target = [u8]>> Publisher<B> {
         self.used += count;
         let mut input = &self.input[..self.used];
         while !input.is_empty() {
-            let (frame, rest) = match Frame::decode(input) {
-                Ok(Some((frame, rest))) if input.len() - rest.len() <= self.frame_limit => {
-                    (frame, rest)
-                }
-                Ok(None) if input.len() < self.frame_limit => break,
-                _ => return self.malformed(),
+            let (frame, rest) = match Frame::decode_bounded(input, self.frame_limit) {
+                Ok(Some(decoded)) => decoded,
+                Ok(None) => break,
+                Err(_) => return self.malformed(),
             };
             // One byte per complete command. Even with the retained prefix,
             // there can be at most input capacity / HEADER commands.
